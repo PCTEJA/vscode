@@ -76,6 +76,29 @@ suite('markdown.engine', () => {
 			assert.ok(!html.includes('<title>'), `Expected no raw <title> tag. Got: ${html}`);
 			assert.ok(html.includes('Next paragraph.'), `Expected paragraph after closed <title> to render. Got: ${html}`);
 		});
+
+		test('Preserves a properly closed <style> element', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<style>p { color: rgb(255, 0, 0); }</style>\n\nAfter.')).html;
+			assert.ok(html.includes('<style>p { color: rgb(255, 0, 0); }</style>'), `Expected closed <style> to be preserved. Got: ${html}`);
+			assert.ok(html.includes('After.'), `Expected paragraph after closed <style> to render. Got: ${html}`);
+		});
+
+		test('Escapes a raw-text tag with a quoted greater-than in an attribute', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('Before <title data-x=">">foo\n\n## Heading')).html;
+			assert.ok(html.includes('&lt;title'), `Expected <title> with quoted attribute to be escaped. Got: ${html}`);
+			assert.ok(!html.includes('<title'), `Expected no raw <title> tag. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Preserves tag-like text inside an attribute value', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div title="<title foo">Visible</div>\n\n## Heading')).html;
+			assert.ok(html.includes('<div title="<title foo">Visible</div>'), `Expected div with tag-like attribute to be unchanged. Got: ${html}`);
+			assert.ok(html.includes('Visible'), `Expected div content to render. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after div to render. Got: ${html}`);
+		});
 	});
 
 	suite('image-caching', () => {

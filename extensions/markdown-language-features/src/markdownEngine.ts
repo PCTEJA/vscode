@@ -352,16 +352,86 @@ export class MarkdownItEngine implements IMdParser {
 	}
 
 	#addRawTextElementRenderer(md: MarkdownIt): void {
-		const rawTextTag = /<\/?(title|textarea|xmp|iframe|noembed|noframes|plaintext|script|style)(\s[^>]*)?\/?>/gi;
-		const rawTextTagExact = /^<\/?(title|textarea|xmp|iframe|noembed|noframes|plaintext|script|style)(\s[^>]*)?\/?>$/i;
+		// Raw-text elements: a bare open tag is passed through verbatim by
+		// markdown-it, and the preview's HTML parser then treats it as a
+		// raw-text element, swallowing the rest of the document as its text.
+		const rawTextElementNames = ['title', 'textarea', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext', 'script', 'style'];
+
+		// Escape a raw-text element's open tag unless its close tag follows in
+		// the same token (a properly closed element, e.g. a <style> block, is
+		// legitimate content and is left alone). The content is split into
+		// tags and text first, tracking quoted attribute values, so a `>`
+		// inside quotes never ends a tag early and tag-like text inside an
+		// attribute value is never mistaken for a tag. Text outside tags is
+		// never modified.
+		const escapeTruncatingRawTextTags = (html: string): string => {
+			type Segment = { text: string; tagName?: string; isClose?: boolean };
+			const segments: Segment[] = [];
+			let i = 0;
+			while (i < html.length) {
+				if (html[i] !== '<' || !/[A-Za-z\/]/.test(html[i + 1] ?? '')) {
+					const next = html.indexOf('<', i);
+					const end = next === -1 ? html.length : next;
+					segments.push({ text: html.slice(i, end) });
+					i = end;
+					continue;
+				}
+				// Scan a tag, skipping `>` inside quotes.
+				let j = i + 1;
+				let quote: string | undefined;
+				while (j < html.length) {
+					const c = html[j];
+					if (quote) {
+						if (c === quote) {
+							quote = undefined;
+						}
+					} else if (c === '"' || c === "'") {
+						quote = c;
+					} else if (c === '>') {
+						break;
+					}
+					j++;
+				}
+				if (j >= html.length) {
+					// No complete tag (e.g. tag-like text inside an attribute
+					// value): the rest is text.
+					segments.push({ text: html.slice(i) });
+					break;
+				}
+				const tag = html.slice(i, j + 1);
+				const nameMatch = /^<\/?([A-Za-z][\w-]*)/.exec(tag);
+				segments.push({ text: tag, tagName: nameMatch ? nameMatch[1].toLowerCase() : undefined, isClose: tag.startsWith('</') });
+				i = j + 1;
+			}
+
+			const openStack: string[] = [];
+			return segments.map((segment, index) => {
+				if (!segment.tagName || !rawTextElementNames.includes(segment.tagName)) {
+					return segment.text;
+				}
+				if (segment.isClose) {
+					const stackIndex = openStack.lastIndexOf(segment.tagName);
+					if (stackIndex === -1) {
+						return md.utils.escapeHtml(segment.text);
+					}
+					openStack.splice(stackIndex, 1);
+					return segment.text;
+				}
+				// Open tag: preserve it only if its close tag follows in this token.
+				const closed = segments.slice(index + 1).some((later) => later.isClose && later.tagName === segment.tagName);
+				if (closed) {
+					openStack.push(segment.tagName);
+					return segment.text;
+				}
+				return md.utils.escapeHtml(segment.text);
+			}).join('');
+		};
 
 		const originalInline = md.renderer.rules.html_inline;
 		md.renderer.rules.html_inline = (tokens, idx, options, env, self) => {
 			const token = tokens[idx];
 			// An `html_inline` token holds exactly one tag.
-			if (rawTextTagExact.test(token.content.trim())) {
-				token.content = md.utils.escapeHtml(token.content);
-			}
+			token.content = escapeTruncatingRawTextTags(token.content);
 			if (originalInline) {
 				return originalInline(tokens, idx, options, env, self);
 			} else {
@@ -372,7 +442,7 @@ export class MarkdownItEngine implements IMdParser {
 		const originalBlock = md.renderer.rules.html_block;
 		md.renderer.rules.html_block = (tokens, idx, options, env, self) => {
 			const token = tokens[idx];
-			token.content = token.content.replace(rawTextTag, (match) => md.utils.escapeHtml(match));
+			token.content = escapeTruncatingRawTextTags(token.content);
 			if (originalBlock) {
 				return originalBlock(tokens, idx, options, env, self);
 			} else {
