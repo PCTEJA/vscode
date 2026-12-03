@@ -122,6 +122,28 @@ suite('markdown.engine', () => {
 			assert.ok(!html.includes('<plaintext>'), `Expected no raw <plaintext> tag. Got: ${html}`);
 			assert.ok(html.includes('<h2'), `Expected heading after <plaintext> to render. Got: ${html}`);
 		});
+
+		test('Does not treat </title:bar> as a title closer', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><title>foo</title:bar></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> to be escaped. Got: ${html}`);
+			assert.ok(!html.includes('<title>'), `Expected no raw <title> tag. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Does not let a comment hide a raw-text close tag', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<style><!--</style><title>bad<!-- --> </style>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Preserves a closed <style> element containing an apparent tag in a string', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render(`<style>p::after { content: '<a title="'; }</style>\n\nAfter.`)).html;
+			assert.ok(html.includes(`<style>p::after { content: '<a title="'; }</style>`), `Expected closed <style> content to be preserved verbatim. Got: ${html}`);
+			assert.ok(html.includes('After.'), `Expected paragraph after closed <style> to render. Got: ${html}`);
+		});
 	});
 
 	suite('image-caching', () => {

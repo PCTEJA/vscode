@@ -363,60 +363,23 @@ export class MarkdownItEngine implements IMdParser {
 
 		// Escape a raw-text element's open tag unless its close tag follows in
 		// the same token (a properly closed element, e.g. a <style> block, is
-		// legitimate content and is left alone, contents included). The
-		// content is split into tags and text first, tracking quoted
-		// attribute values, so a `>` inside quotes never ends a tag early
-		// and tag-like text inside an attribute value is never mistaken for
-		// a tag. Comments and declarations are opaque segments. Text outside
-		// tags is never modified. Every scanner step consumes at least one
-		// character, so the scan always terminates.
+		// legitimate content and is left alone, contents included). The scan
+		// is raw-text aware: once an opener is found, its actual end tag is
+		// located directly in the remaining raw text — intervening comments,
+		// attributes and tags are not interpreted, because the parser treats
+		// raw-text contents as plain text. Tag names must end at an HTML
+		// tag-name delimiter (whitespace, `/` or `>`), so `</title:bar>` is
+		// not a title closer. Comments and declarations are opaque segments.
+		// Text outside tags is never modified. Every scanner step consumes
+		// at least one character, so the scan always terminates.
 		const escapeTruncatingRawTextTags = (html: string): string => {
-			type Segment = { text: string; tagName?: string; isClose?: boolean };
-			const segments: Segment[] = [];
-			let i = 0;
-			while (i < html.length) {
-				if (html[i] !== '<') {
-					const next = html.indexOf('<', i);
-					const end = next === -1 ? html.length : next;
-					segments.push({ text: html.slice(i, end) });
-					i = end;
-					continue;
-				}
-				// Comment: opaque segment.
-				if (html.startsWith('<!--', i)) {
-					const end = html.indexOf('-->', i + 4);
-					if (end !== -1) {
-						segments.push({ text: html.slice(i, end + 3) });
-						i = end + 3;
-						continue;
-					}
-					segments.push({ text: '<' });
-					i++;
-					continue;
-				}
-				// Declaration or processing instruction: opaque segment.
-				if (html[i + 1] === '!' || html[i + 1] === '?') {
-					const end = html.indexOf('>', i + 2);
-					if (end !== -1) {
-						segments.push({ text: html.slice(i, end + 1) });
-						i = end + 1;
-						continue;
-					}
-					segments.push({ text: '<' });
-					i++;
-					continue;
-				}
-				// A `<` that does not start a tag (e.g. `a < b`): literal text.
-				if (!/[A-Za-z\/]/.test(html[i + 1] ?? '')) {
-					segments.push({ text: '<' });
-					i++;
-					continue;
-				}
-				// Scan a tag, skipping `>` inside quotes.
-				let j = i + 1;
+			// Returns the index of the `>` ending the tag starting at `from`,
+			// skipping `>` inside quotes, or -1 if the tag is unterminated.
+			const scanTagEnd = (from: number): number => {
+				let k = from + 1;
 				let quote: string | undefined;
-				while (j < html.length) {
-					const c = html[j];
+				while (k < html.length) {
+					const c = html[k];
 					if (quote) {
 						if (c === quote) {
 							quote = undefined;
@@ -424,54 +387,104 @@ export class MarkdownItEngine implements IMdParser {
 					} else if (c === '"' || c === "'") {
 						quote = c;
 					} else if (c === '>') {
-						break;
+						return k;
 					}
-					j++;
+					k++;
 				}
-				if (j >= html.length) {
+				return -1;
+			};
+
+			let out = '';
+			let i = 0;
+			while (i < html.length) {
+				if (html[i] !== '<') {
+					const next = html.indexOf('<', i);
+					const end = next === -1 ? html.length : next;
+					out += html.slice(i, end);
+					i = end;
+					continue;
+				}
+				// Comment: opaque segment.
+				if (html.startsWith('<!--', i)) {
+					const end = html.indexOf('-->', i + 4);
+					if (end !== -1) {
+						out += html.slice(i, end + 3);
+						i = end + 3;
+						continue;
+					}
+					out += '<';
+					i++;
+					continue;
+				}
+				// Declaration or processing instruction: opaque segment.
+				if (html[i + 1] === '!' || html[i + 1] === '?') {
+					const end = html.indexOf('>', i + 2);
+					if (end !== -1) {
+						out += html.slice(i, end + 1);
+						i = end + 1;
+						continue;
+					}
+					out += '<';
+					i++;
+					continue;
+				}
+				// A `<` that does not start a tag (e.g. `a < b`): literal text.
+				if (!/[A-Za-z\/]/.test(html[i + 1] ?? '')) {
+					out += '<';
+					i++;
+					continue;
+				}
+				const tagEnd = scanTagEnd(i);
+				if (tagEnd === -1) {
 					// No complete tag: the rest is text.
-					segments.push({ text: html.slice(i) });
+					out += html.slice(i);
 					break;
 				}
-				const tag = html.slice(i, j + 1);
-				const nameMatch = /^<\/?([A-Za-z][\w-]*)/.exec(tag);
-				segments.push({ text: tag, tagName: nameMatch ? nameMatch[1].toLowerCase() : undefined, isClose: tag.startsWith('</') });
-				i = j + 1;
-			}
-
-			const out: string[] = [];
-			let s = 0;
-			while (s < segments.length) {
-				const segment = segments[s];
-				if (!segment.tagName || !rawTextElementNames.includes(segment.tagName)) {
-					out.push(segment.text);
-					s++;
+				const tag = html.slice(i, tagEnd + 1);
+				// The name runs to the next tag-name delimiter (whitespace,
+				// `/` or `>`), so `title:bar` is a different name than `title`.
+				const nameMatch = /^<\/?([^\s\/>]+)/.exec(tag);
+				const tagName = nameMatch ? nameMatch[1].toLowerCase() : undefined;
+				if (!tagName || !rawTextElementNames.includes(tagName)) {
+					out += tag;
+					i = tagEnd + 1;
 					continue;
 				}
-				if (segment.isClose) {
+				if (tag.startsWith('</')) {
 					// A close tag with no preserved open tag before it in
 					// this token is stray: escape it.
-					out.push(md.utils.escapeHtml(segment.text));
-					s++;
+					out += md.utils.escapeHtml(tag);
+					i = tagEnd + 1;
 					continue;
 				}
-				if (unclosableRawTextElements.includes(segment.tagName)) {
-					out.push(md.utils.escapeHtml(segment.text));
-					s++;
+				if (unclosableRawTextElements.includes(tagName)) {
+					out += md.utils.escapeHtml(tag);
+					i = tagEnd + 1;
 					continue;
 				}
-				// Open tag: preserve it, its contents and its close tag
-				// only if the close tag follows in this token.
-				const closeIndex = segments.findIndex((later, j) => j > s && later.isClose && later.tagName === segment.tagName);
-				if (closeIndex === -1) {
-					out.push(md.utils.escapeHtml(segment.text));
-					s++;
+				// Raw-text open tag: find its actual end tag directly in
+				// the remaining raw text. The name must end at a delimiter,
+				// so `</title:bar>` does not close a title.
+				const closeRe = new RegExp(`</${tagName}(?=[\\s/>])`, 'i');
+				const closeMatch = closeRe.exec(html.slice(tagEnd + 1));
+				if (!closeMatch) {
+					out += md.utils.escapeHtml(tag);
+					i = tagEnd + 1;
 					continue;
 				}
-				out.push(segments.slice(s, closeIndex + 1).map((part) => part.text).join(''));
-				s = closeIndex + 1;
+				const closeStart = tagEnd + 1 + closeMatch.index;
+				const closeEnd = scanTagEnd(closeStart);
+				if (closeEnd === -1) {
+					// Unterminated end tag: escape the opener instead.
+					out += md.utils.escapeHtml(tag);
+					i = tagEnd + 1;
+					continue;
+				}
+				// Preserve the open tag, its contents and its close tag.
+				out += html.slice(i, closeEnd + 1);
+				i = closeEnd + 1;
 			}
-			return out.join('');
+			return out;
 		};
 
 		const originalInline = md.renderer.rules.html_inline;
