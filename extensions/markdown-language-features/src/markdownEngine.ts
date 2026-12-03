@@ -390,25 +390,91 @@ export class MarkdownItEngine implements IMdParser {
 		}
 		let renderEnv: unknown = null;
 		let openStack: OpenElement[] = [];
-		// The inline-token stack for the block currently being rendered.
+		// A count of each element name on the open-element stack, kept
+		// in step with the stack, so an unmatched end tag is a constant
+		// time lookup instead of a rescan of the whole stack.
+		const stackNameCounts = new Map<string, number>();
+		const pushStack = (entry: OpenElement): void => {
+			openStack.push(entry);
+			stackNameCounts.set(entry.name, (stackNameCounts.get(entry.name) ?? 0) + 1);
+		};
+		const popStack = (): OpenElement | undefined => {
+			const entry = openStack.pop();
+			if (entry !== undefined) {
+				const count = (stackNameCounts.get(entry.name) ?? 0) - 1;
+				if (count <= 0) {
+					stackNameCounts.delete(entry.name);
+				} else {
+					stackNameCounts.set(entry.name, count);
+				}
+			}
+			return entry;
+		};
+		const truncateStack = (length: number): void => {
+			for (let s = openStack.length - 1; s >= length; s--) {
+				const entry = openStack[s];
+				const count = (stackNameCounts.get(entry.name) ?? 0) - 1;
+				if (count <= 0) {
+					stackNameCounts.delete(entry.name);
+				} else {
+					stackNameCounts.set(entry.name, count);
+				}
+			}
+			openStack.length = length;
+		};
+		const resetStack = (stack: OpenElement[]): void => {
+			openStack = stack;
+			stackNameCounts.clear();
+			for (const entry of stack) {
+				stackNameCounts.set(entry.name, (stackNameCounts.get(entry.name) ?? 0) + 1);
+			}
+		};
+		const stackHasName = (name: string): boolean => stackNameCounts.has(name);
+		// Pop foreign elements until the content is HTML again (the top
+		// is an HTML element, an integration point, or the stack is
+		// empty). A breakout tag — a generated block wrapper, a
+		// source-map marker div, or a breakout tag in the content — does
+		// this, and the pop is permanent: the parser really left foreign
+		// content, so the elements stay popped for later tokens.
+		const applyBreakout = (): void => {
+			while (openStack.length > 0) {
+				const top = openStack[openStack.length - 1];
+				if (top.ns === 'html' || top.integration) {
+					break;
+				}
+				popStack();
+			}
+		};
 		// Inline tokens live inside a block markdown-it wraps in a
 		// generated element (a paragraph, heading, list item, ...), which
-		// is a breakout tag, so the inline stack starts from the block
-		// stack with foreign elements popped and a placeholder HTML
-		// element for the wrapper pushed. Elements opened here are scoped
-		// to this block and do not leak into the next block.
+		// is a breakout tag. The wrapper is tracked as a placeholder HTML
+		// element on the shared stack: elements opened inside the block
+		// are scoped to it, and when the block ends the stack is
+		// truncated to just below the placeholder, so the breakout that
+		// opened the block stays in effect for later blocks. (The
+		// placeholder is named `p`, the commonest wrapper; every
+		// generated wrapper is a special HTML element, so the blocking
+		// behaviour is the same whichever wrapper it really is.)
 		let inlineTokens: unknown = null;
-		let inlineStack: OpenElement[] | null = null;
-		let savedBlockStack: OpenElement[] | null = null;
+		let inlinePlaceholder: OpenElement | null = null;
+		const endInlineBlock = (): void => {
+			if (inlinePlaceholder !== null) {
+				const at = openStack.indexOf(inlinePlaceholder);
+				if (at !== -1) {
+					truncateStack(at);
+				}
+				inlinePlaceholder = null;
+			}
+			inlineTokens = null;
+		};
 		const ensureRenderStack = (env: unknown): void => {
 			// No environment means no render to share across: use a fresh
 			// stack per token.
 			if (env === undefined || env === null || env !== renderEnv) {
 				renderEnv = env;
-				openStack = [];
+				resetStack([]);
 				inlineTokens = null;
-				inlineStack = null;
-				savedBlockStack = null;
+				inlinePlaceholder = null;
 			}
 		};
 		const isForeignContent = (): boolean => {
@@ -541,7 +607,9 @@ export class MarkdownItEngine implements IMdParser {
 			}
 			if (name === 'annotation-xml') {
 				const encoding = getAttributeValue(tag, 'encoding');
-				return encoding !== undefined && (encoding.trim().toLowerCase() === 'text/html' || encoding.trim().toLowerCase() === 'application/xhtml+xml');
+				// The value must match exactly (ASCII case-insensitive);
+				// leading or trailing whitespace makes it not match.
+				return encoding !== undefined && (encoding.toLowerCase() === 'text/html' || encoding.toLowerCase() === 'application/xhtml+xml');
 			}
 			return mathIntegrationPointNames.has(name);
 		};
@@ -838,6 +906,11 @@ export class MarkdownItEngine implements IMdParser {
 					} else {
 						base = state;
 					}
+					// Persist the resolved base state: the dash states never
+					// process a character themselves, and leaving `state` as
+					// a dash state would let the next character (for example
+					// a `>`) be misread as ending the comment.
+					state = base;
 					if (c === '-' && (base === 'escaped' || base === 'double')) {
 						state = base === 'escaped' ? 'escDash' : 'dblDash';
 						j++;
@@ -1117,8 +1190,12 @@ export class MarkdownItEngine implements IMdParser {
 						i = end + 1;
 						continue;
 					}
-					out += '<';
-					i++;
+					// No `>` in the rest of the token: the whole remainder
+					// is this unterminated opaque comment. Consume it at
+					// once so a long run of such openers does not rescan
+					// the suffix on every one.
+					out += html.slice(i);
+					i = html.length;
 					continue;
 				}
 				// An end-tag opening not followed by an ASCII letter (other
@@ -1131,8 +1208,10 @@ export class MarkdownItEngine implements IMdParser {
 						i = end + 1;
 						continue;
 					}
-					out += '<';
-					i++;
+					// No `>` in the rest of the token: consume the whole
+					// remainder as this unterminated bogus comment.
+					out += html.slice(i);
+					i = html.length;
 					continue;
 				}
 				// A `<` that does not start a tag (e.g. `a < b`): literal text.
@@ -1162,12 +1241,16 @@ export class MarkdownItEngine implements IMdParser {
 				}
 				const isEndTag = tag.startsWith('</');
 				if (isEndTag) {
-					// Find the matching open element.
+					// Find the matching open element. An unmatched name
+						// is a constant-time lookup, so a long run of
+						// unmatched closers does not rescan the stack.
 					let matched = -1;
-					for (let s = openStack.length - 1; s >= 0; s--) {
-						if (openStack[s].name === tagName) {
-							matched = s;
-							break;
+					if (stackHasName(tagName)) {
+						for (let s = openStack.length - 1; s >= 0; s--) {
+							if (openStack[s].name === tagName) {
+								matched = s;
+								break;
+							}
 						}
 					}
 					if (matched !== -1) {
@@ -1189,7 +1272,7 @@ export class MarkdownItEngine implements IMdParser {
 							}
 						}
 						if (!blocked) {
-							openStack.length = matched;
+							truncateStack(matched);
 							out += tag;
 							i = tagEnd + 1;
 							continue;
@@ -1217,17 +1300,9 @@ export class MarkdownItEngine implements IMdParser {
 				// Start tag.
 				let inForeign = isForeignContent();
 				if (inForeign && isBreakoutTag(tagName, tag)) {
-					// A breakout tag exits foreign content: pop foreign
-					// elements until the content is HTML again (the top is
-					// an integration point, an HTML element, or the stack
-					// is empty), then handle the tag as HTML.
-					while (openStack.length > 0) {
-						const top = openStack[openStack.length - 1];
-						if (top.ns === 'html' || top.integration) {
-							break;
-						}
-						openStack.pop();
-					}
+					// A breakout tag exits foreign content, then the tag
+					// is handled as HTML.
+					applyBreakout();
 					inForeign = false;
 				}
 				if (inForeign) {
@@ -1247,15 +1322,29 @@ export class MarkdownItEngine implements IMdParser {
 						if (openStack[openStack.length - 1].name === 'annotation-xml' && tagName === 'svg') {
 							ns = 'svg';
 						}
-						openStack.push({ name: tagName, ns, integration: isIntegrationPoint(tagName, ns, tag) });
+						pushStack({ name: tagName, ns, integration: isIntegrationPoint(tagName, ns, tag) });
 					}
 					out += tag;
 					i = tagEnd + 1;
 					continue;
 				}
-				// HTML content.
+				// HTML content. A `mglyph` or `malignmark` inside a
+					// MathML text integration point stays in the MathML
+					// namespace (the HTML parser's MathML text
+					// integration-point exceptions): it is a foreign
+				// element, not an HTML element.
+				const top = openStack[openStack.length - 1];
+				if (top !== undefined && top.ns === 'math' && top.integration && mathIntegrationPointNames.has(top.name)
+					&& (tagName === 'mglyph' || tagName === 'malignmark')) {
+					if (!isSelfClosing) {
+						pushStack({ name: tagName, ns: 'math', integration: false });
+					}
+					out += tag;
+					i = tagEnd + 1;
+					continue;
+				}
 				if (!isSelfClosing && (tagName === 'svg' || tagName === 'math')) {
-					openStack.push({ name: tagName, ns: tagName as 'svg' | 'math', integration: false });
+					pushStack({ name: tagName, ns: tagName as 'svg' | 'math', integration: false });
 					out += tag;
 					i = tagEnd + 1;
 					continue;
@@ -1267,7 +1356,7 @@ export class MarkdownItEngine implements IMdParser {
 					// elements, so `<div/>` is an open div; void elements
 					// are never pushed, so they never block an end tag.
 					if (!voidElementNames.has(tagName)) {
-						openStack.push({ name: tagName, ns: 'html', integration: false });
+						pushStack({ name: tagName, ns: 'html', integration: false });
 					}
 					out += tag;
 					i = tagEnd + 1;
@@ -1306,35 +1395,44 @@ export class MarkdownItEngine implements IMdParser {
 			return out;
 		};
 
+		// A generated block wrapper (paragraph, heading, list item, ...)
+		// is a breakout tag, so it exits foreign content before the
+		// block's inline tokens run — including blocks with no inline
+		// HTML at all, where no `html_inline` handler runs. Hook the
+		// renderer's token dispatch for the block-opening tokens whose
+		// tag is a breakout tag, and apply the breakout to the shared
+		// stack. The hook is a no-op when there is no render environment
+		// (the fallbacks below call `renderToken` without one).
+		const blockBreakoutTokenTypes = new Set([
+			'paragraph_open', 'heading_open', 'bullet_list_open',
+			'ordered_list_open', 'list_item_open', 'blockquote_open',
+			'table_open', 'dl_open', 'dt_open', 'dd_open',
+			'hr', 'fence', 'code_block',
+		]);
+		const originalRenderToken = md.renderer.renderToken.bind(md.renderer);
+		md.renderer.renderToken = (tokens, idx, options, env, self) => {
+			if (env !== undefined && env !== null && blockBreakoutTokenTypes.has(tokens[idx].type)) {
+				ensureRenderStack(env);
+				applyBreakout();
+			}
+			return originalRenderToken(tokens, idx, options, env, self);
+		};
+
 		const originalInline = md.renderer.rules.html_inline;
 		md.renderer.rules.html_inline = (tokens, idx, options, env, self) => {
 			const token = tokens[idx];
 			// An `html_inline` token holds exactly one tag.
 			ensureRenderStack(env);
 			if (inlineTokens !== tokens) {
-				// A new block: the generated wrapper is a breakout tag,
-				// so start the inline stack from the block stack with
-				// foreign elements popped and a placeholder HTML element
-				// for the wrapper pushed. (The placeholder is named `p`,
-				// the commonest wrapper; every generated wrapper is a
-				// special HTML element, so the blocking behaviour is the
-				// same whichever wrapper it really is.)
-				if (savedBlockStack !== null) {
-					openStack = savedBlockStack;
-				}
-				savedBlockStack = openStack;
-				const next: OpenElement[] = [...openStack];
-				while (next.length > 0) {
-					const top = next[next.length - 1];
-					if (top.ns === 'html' || top.integration) {
-						break;
-					}
-					next.pop();
-				}
-				next.push({ name: 'p', ns: 'html', integration: false });
-				inlineStack = next;
+				// A new block: end the previous block's inline scope,
+				// then the generated wrapper breaks out of foreign
+				// content and is tracked as a placeholder HTML element
+				// on the shared stack.
+				endInlineBlock();
+				applyBreakout();
+				inlinePlaceholder = { name: 'p', ns: 'html', integration: false };
+				pushStack(inlinePlaceholder);
 				inlineTokens = tokens;
-				openStack = inlineStack;
 			}
 			token.content = escapeTruncatingRawTextTags(token.content);
 			if (originalInline) {
@@ -1345,16 +1443,18 @@ export class MarkdownItEngine implements IMdParser {
 		};
 
 		const originalBlock = md.renderer.rules.html_block;
-		md.renderer.rules.html_block = (tokens, idx, options, env, self) => {
+		const myHtmlBlock = (tokens, idx, options, env, self) => {
 			const token = tokens[idx];
 			ensureRenderStack(env);
-			// The previous block's inline stack (if any) is over: restore
-			// the block-level stack before processing this block.
-			if (savedBlockStack !== null) {
-				openStack = savedBlockStack;
-				savedBlockStack = null;
-				inlineStack = null;
-				inlineTokens = null;
+			// The previous block's inline scope (if any) is over.
+			endInlineBlock();
+			// `pluginSourceMap` wraps this rule (it is registered after
+			// it) and emits a `<div ...></div>` marker before each
+			// `html_block`. That marker is a breakout tag, so it exits
+			// foreign content before this block's content is parsed. When
+			// this rule has been wrapped, apply the same breakout here.
+			if (md.renderer.rules.html_block !== myHtmlBlock) {
+				applyBreakout();
 			}
 			token.content = escapeTruncatingRawTextTags(token.content);
 			if (originalBlock) {
@@ -1363,6 +1463,7 @@ export class MarkdownItEngine implements IMdParser {
 				return self.renderToken(tokens, idx, options);
 			}
 		};
+		md.renderer.rules.html_block = myHtmlBlock;
 	}
 
 	#toResourceUri(href: string, currentDocument: vscode.Uri | undefined, resourceProvider: WebviewResourceProvider | undefined): string {

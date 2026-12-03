@@ -543,6 +543,81 @@ suite('markdown.engine', () => {
 			assert.ok(Date.now() - start < 5000, `Expected a long run of < inside escaped script data to render within 5s. Took: ${Date.now() - start}ms`);
 			assert.ok(html.includes('<h2') || html.includes('&lt;script&gt;'), `Expected the document to render. Got: ${html.slice(0, 200)}`);
 		});
+
+		test('Keeps the escaped state after an ordinary character follows a dash state in script data', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<script><!--a><script></script>\n\n## After')).html;
+			assert.ok(html.includes('&lt;script&gt;'), `Expected the unclosed <script> after a dash state to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the script element to render. Got: ${html}`);
+		});
+
+		test('Closes a script element with a genuine close tag after the double-escaped state ends', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<script><!--a><script></script></script>\n\n## After')).html;
+			assert.ok(!html.includes('&lt;script&gt;'), `Expected the closed <script> to be preserved. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the script element to render. Got: ${html}`);
+		});
+
+		test('Treats a raw-text element after a generated paragraph with no inline HTML as HTML', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg>\n\nhello\n\n<title>bad</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> after a plain-text paragraph to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Treats a raw-text element after a generated paragraph with inline HTML as HTML', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg>\n\nhello <em>x</em>\n\n<title>bad</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> after a paragraph with inline HTML to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Treats a raw-text element after a source-map marker as HTML', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg>\n\n<title>bad</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> after the source-map marker to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Keeps mglyph in the MathML namespace inside a MathML text integration point', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><math><mi><mglyph><title><div><style>bad</title></mglyph></mi></math></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after a breakout div inside mglyph to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the MathML element to render. Got: ${html}`);
+		});
+
+		test('Keeps malignmark in the MathML namespace inside a MathML text integration point', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><math><mi><malignmark><title><div><style>bad</title></malignmark></mi></math></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after a breakout div inside malignmark to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the MathML element to render. Got: ${html}`);
+		});
+
+		test('Does not treat a whitespace-padded annotation-xml encoding as an HTML encoding', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><math><annotation-xml encoding=" text/html "><title><div><style>bad</title></annotation-xml></math></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after a breakout div inside a non-integration annotation-xml element to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the MathML element to render. Got: ${html}`);
+		});
+
+		test('Does not rescan a deep stack for repeated unmatched closers', async () => {
+			const engine = createNewMarkdownEngine();
+			const input = '<div>'.repeat(2000) + '</x>'.repeat(2000) + '\n\n## After';
+			const start = Date.now();
+			const html = (await engine.render(input)).html;
+			assert.ok(Date.now() - start < 5000, `Expected repeated unmatched closers to render within 5s. Took: ${Date.now() - start}ms`);
+			assert.ok(html.includes('<h2'), `Expected heading after the deep stack to render. Got: ${html.slice(0, 200)}`);
+		});
+
+		test('Does not rescan unterminated bogus comments', async () => {
+			const engine = createNewMarkdownEngine();
+			for (const opener of ['<?', '<!', '</1']) {
+				const input = '<div>' + opener.repeat(2000);
+				const start = Date.now();
+				await engine.render(input);
+				assert.ok(Date.now() - start < 5000, `Expected unterminated ${opener} to render within 5s. Took: ${Date.now() - start}ms`);
+			}
+		});
 	});
 
 	suite('image-caching', () => {
