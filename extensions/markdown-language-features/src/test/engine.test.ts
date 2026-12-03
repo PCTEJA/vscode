@@ -253,6 +253,62 @@ suite('markdown.engine', () => {
 			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> to be escaped. Got: ${html}`);
 			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
 		});
+
+		test('Detects a </script> inside an apparent script start tag in escaped data', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<script><!--<script><script x="</script>"></script><title>bad</script>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> after the closed script to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Detects a --> inside an apparent script start tag in escaped data', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<script><!--<script x="-->"></script><title>bad</script>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> after the closed script to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Detects a </script> inside a double-escaped end tag', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<script><!--<script></script x="</script>"></script><title>bad</script>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> after the closed script to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Leaves both script states on --> in double-escaped data', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<script><!--<script>--> <script></script><title>bad</script>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> after the closed script to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Ends a malformed doctype at the first > whatever quotes it holds', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<!DOCTYPE html x="x><title>bad">\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Preserves a real doctype with PUBLIC and SYSTEM identifiers', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">\n\n## After')).html;
+			assert.ok(html.includes('<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">'), `Expected doctype to be preserved verbatim. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the doctype to render. Got: ${html}`);
+		});
+
+		test('Ends an invalid end-tag opening at the first > whatever quotes it holds', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div></ x="x><title>bad">\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Ends an end-tag opening followed by a digit at the first >', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div></1 x="x><title>bad">\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
 	});
 
 	suite('image-caching', () => {

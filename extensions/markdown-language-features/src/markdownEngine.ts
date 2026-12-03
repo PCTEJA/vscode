@@ -371,19 +371,23 @@ export class MarkdownItEngine implements IMdParser {
 		// tag-name delimiter (ASCII whitespace, `/` or `>`), so `</title:bar>`
 		// is not a title closer and a non-ASCII space does not end a name.
 		// Comments end at --> or --!> and include the abrupt empty forms
-		// <!--> and <!--->. A `<?...>` processing instruction and a `<!...>`
-		// that is not a comment or a doctype are bogus comments ending at
-		// the first `>`, whatever quotes they contain. For <script>, the
-		// parser's character-level escaped and double-escaped states apply:
-		// `<!--` enters the escaped state, `-->` leaves it (or leaves the
-		// double-escaped state, back to escaped), a <script> start tag in
-		// the escaped state enters the double-escaped state, and a
-		// </script> there only leaves the double-escaped state. Other tags
-		// in script data are plain text and are not skipped, so a <script>
-		// or </script> inside one is still detected. Comments and
-		// declarations are opaque segments. Text outside tags is never
-		// modified. Every scanner step consumes at least one character, so
-		// the scan always terminates.
+		// <!--> and <!--->. A `<?...>` processing instruction, a `<!...>`
+		// that is not a comment or a doctype, and an end-tag opening not
+		// followed by an ASCII letter (other than a bare `</>`) are bogus
+		// comments ending at the first `>`, whatever quotes they contain. A
+		// doctype follows its own tokenizer states, including PUBLIC/SYSTEM
+		// identifiers and bogus-doctype handling. For <script>, the parser's
+		// character-level escaped and double-escaped states apply: `<!--`
+		// enters the escaped state, `-->` leaves both states, a <script>
+		// start tag in the escaped state enters the double-escaped state,
+		// and a </script> there only leaves the double-escaped state.
+		// Apparent tags in script data are state transitions, not tag
+		// tokens: their apparent attributes are data, so a <script>,
+		// </script> or --> inside one is still detected. Only the actual
+		// closing </script> is scanned as a tag. Comments and declarations
+		// are opaque segments. Text outside tags is never modified. Every
+		// scanner step consumes at least one character, so the scan always
+		// terminates.
 		const escapeTruncatingRawTextTags = (html: string): string => {
 			// Returns the index of the `>` ending the tag starting at `from`,
 			// or -1 if the tag is unterminated. Follows the HTML tokenizer's
@@ -485,11 +489,8 @@ export class MarkdownItEngine implements IMdParser {
 						continue;
 					}
 					if (html.startsWith('-->', j)) {
-						if (doubleEscaped) {
-							doubleEscaped = false;
-						} else if (escaped) {
-							escaped = false;
-						}
+						escaped = false;
+						doubleEscaped = false;
 						j += 3;
 						continue;
 					}
@@ -499,38 +500,162 @@ export class MarkdownItEngine implements IMdParser {
 							const isEnd = html[j + 1] === '/';
 							if (isEnd) {
 								if (doubleEscaped) {
+									// Leaves the double-escaped state only.
+									// Its apparent attributes are data, so
+									// keep scanning them character by
+									// character instead of skipping the tag.
 									doubleEscaped = false;
-									const tagEnd = scanTagEnd(j);
-									if (tagEnd === -1) {
-										return -1;
-									}
-									j = tagEnd + 1;
+									j += nameMatch[0].length;
 									continue;
 								}
 								return j;
 							}
-							if (escaped) {
-								// A <script> start tag is a real tag token
-								// in the escaped states, so skip its span: a
-								// tag-like sequence in its attribute value
-								// is not a tag. In plain script data it is
-								// text and is not skipped.
-								if (!doubleEscaped) {
-									doubleEscaped = true;
-								}
-								const tagEnd = scanTagEnd(j);
-								if (tagEnd === -1) {
-									return -1;
-								}
-								j = tagEnd + 1;
-								continue;
+							if (escaped && !doubleEscaped) {
+								doubleEscaped = true;
 							}
+							// A start tag is a state transition only; its
+							// apparent attributes are data, so do not skip
+							// them either.
+							j += nameMatch[0].length;
+							continue;
 						}
 						// Any other tag in script data is plain text: do not
 						// skip it, so a <script> or </script> inside it is
 						// still detected.
 					}
 					j++;
+				}
+				return -1;
+			};
+
+			// Returns the index of the `>` ending the doctype starting just
+			// after the `<!DOCTYPE` keyword at `from`, or -1 if it is
+			// unterminated. Follows the DOCTYPE tokenizer states: the name,
+			// then the PUBLIC and SYSTEM identifiers (each quoted, and a `>`
+			// inside one still ends the doctype), with anything unexpected
+			// after the name falling into bogus-doctype handling, which ends
+			// at the first `>` whatever quotes it contains.
+			const scanDoctypeEnd = (from: number): number => {
+				type DoctypeState = 'beforeName' | 'name' | 'afterName' | 'beforePublicId' | 'publicIdDq' | 'publicIdSq' | 'afterPublicId' | 'betweenIds' | 'beforeSystemId' | 'systemIdDq' | 'systemIdSq' | 'afterSystemId' | 'bogus';
+				const isWhitespace = (c: string): boolean => c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r';
+				let state: DoctypeState = 'beforeName';
+				let k = from;
+				while (k < html.length) {
+					const c = html[k];
+					if (state === 'beforeName') {
+						if (c === '>') {
+							return k;
+						}
+						if (!isWhitespace(c)) {
+							state = 'name';
+						}
+					} else if (state === 'name') {
+						if (c === '>') {
+							return k;
+						}
+						if (isWhitespace(c)) {
+							state = 'afterName';
+						}
+					} else if (state === 'afterName') {
+						if (c === '>') {
+							return k;
+						}
+						if (!isWhitespace(c)) {
+							if (html.slice(k, k + 6).toUpperCase() === 'PUBLIC') {
+								state = 'beforePublicId';
+								k += 6;
+								continue;
+							}
+							if (html.slice(k, k + 6).toUpperCase() === 'SYSTEM') {
+								state = 'beforeSystemId';
+								k += 6;
+								continue;
+							}
+							state = 'bogus';
+						}
+					} else if (state === 'beforePublicId') {
+						if (c === '>') {
+							return k;
+						}
+						if (c === '"') {
+							state = 'publicIdDq';
+						} else if (c === "'") {
+							state = 'publicIdSq';
+						} else if (!isWhitespace(c)) {
+							state = 'bogus';
+						}
+					} else if (state === 'publicIdDq') {
+						if (c === '"') {
+							state = 'afterPublicId';
+						} else if (c === '>') {
+							return k;
+						}
+					} else if (state === 'publicIdSq') {
+						if (c === "'") {
+							state = 'afterPublicId';
+						} else if (c === '>') {
+							return k;
+						}
+					} else if (state === 'afterPublicId') {
+						if (c === '>') {
+							return k;
+						}
+						if (c === '"') {
+							state = 'systemIdDq';
+						} else if (c === "'") {
+							state = 'systemIdSq';
+						} else if (isWhitespace(c)) {
+							state = 'betweenIds';
+						} else {
+							state = 'bogus';
+						}
+					} else if (state === 'betweenIds') {
+						if (c === '>') {
+							return k;
+						}
+						if (c === '"') {
+							state = 'systemIdDq';
+						} else if (c === "'") {
+							state = 'systemIdSq';
+						} else if (!isWhitespace(c)) {
+							state = 'bogus';
+						}
+					} else if (state === 'beforeSystemId') {
+						if (c === '>') {
+							return k;
+						}
+						if (c === '"') {
+							state = 'systemIdDq';
+						} else if (c === "'") {
+							state = 'systemIdSq';
+						} else if (!isWhitespace(c)) {
+							state = 'bogus';
+						}
+					} else if (state === 'systemIdDq') {
+						if (c === '"') {
+							state = 'afterSystemId';
+						} else if (c === '>') {
+							return k;
+						}
+					} else if (state === 'systemIdSq') {
+						if (c === "'") {
+							state = 'afterSystemId';
+						} else if (c === '>') {
+							return k;
+						}
+					} else if (state === 'afterSystemId') {
+						if (c === '>') {
+							return k;
+						}
+						if (!isWhitespace(c)) {
+							state = 'bogus';
+						}
+					} else { // bogus
+						if (c === '>') {
+							return k;
+						}
+					}
+					k++;
 				}
 				return -1;
 			};
@@ -599,10 +724,23 @@ export class MarkdownItEngine implements IMdParser {
 					// A `<?...>` processing instruction and a `<!...>` that
 					// is not a comment or a doctype are bogus comments: they
 					// end at the first `>`, whatever quotes they contain.
-					// A doctype keeps the tag scanner, which follows the
-					// attribute states.
+					// A doctype follows its own tokenizer states.
 					const isDoctype = html[i + 1] === '!' && /^<!doctype(?=[ \t\n\f\r/>])/i.test(html.slice(i));
-					const end = isDoctype ? scanTagEnd(i) : html.indexOf('>', i + 2);
+					const end = isDoctype ? scanDoctypeEnd(i + 9) : html.indexOf('>', i + 2);
+					if (end !== -1) {
+						out += html.slice(i, end + 1);
+						i = end + 1;
+						continue;
+					}
+					out += '<';
+					i++;
+					continue;
+				}
+				// An end-tag opening not followed by an ASCII letter (other
+				// than a bare `</>`) is a bogus comment ending at the first
+				// `>`, whatever quotes it contains.
+				if (html[i + 1] === '/' && html[i + 2] !== '>' && !/[A-Za-z]/.test(html[i + 2] ?? '')) {
+					const end = html.indexOf('>', i + 2);
 					if (end !== -1) {
 						out += html.slice(i, end + 1);
 						i = end + 1;
