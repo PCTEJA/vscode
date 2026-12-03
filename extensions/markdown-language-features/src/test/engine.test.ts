@@ -374,6 +374,66 @@ suite('markdown.engine', () => {
 			const html = (await engine.render(input)).html;
 			assert.ok(html.includes('<h2'), `Expected heading after unclosed openers to render. Got: ${html.slice(0, 200)}`);
 		});
+
+		test('Does not rescan the whole suffix per opener after a trailing comment', async () => {
+			const engine = createNewMarkdownEngine();
+			const input = '<script>'.repeat(2000) + '<!--' + '\n\n## After';
+			const start = Date.now();
+			const html = (await engine.render(input)).html;
+			assert.ok(Date.now() - start < 5000, `Expected many script openers with a trailing comment to render within 5s. Took: ${Date.now() - start}ms`);
+			assert.ok(html.includes('After'), `Expected content after unclosed openers to survive. Got: ${html.slice(0, 200)}`);
+		});
+
+		test('Does not rescan the whole suffix per opener after a trailing comment pair', async () => {
+			const engine = createNewMarkdownEngine();
+			const input = '<script>'.repeat(2000) + '<!--' + '-->' + '\n\n## After';
+			const start = Date.now();
+			const html = (await engine.render(input)).html;
+			assert.ok(Date.now() - start < 5000, `Expected many script openers with a trailing comment pair to render within 5s. Took: ${Date.now() - start}ms`);
+			assert.ok(html.includes('After'), `Expected content after unclosed openers to survive. Got: ${html.slice(0, 200)}`);
+		});
+
+		test('Escapes a raw-text element inside an SVG title', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><style>bad</title></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> inside an SVG title to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG title to render. Got: ${html}`);
+		});
+
+		test('Escapes a textarea inside an SVG title', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><textarea>bad</title></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;textarea&gt;'), `Expected <textarea> inside an SVG title to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG title to render. Got: ${html}`);
+		});
+
+		test('Preserves a plain SVG title', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title>My Title</title></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('<title>My Title</title>'), `Expected plain SVG title to be preserved verbatim. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG title to render. Got: ${html}`);
+		});
+
+		test('Preserves a closed style inside an SVG title', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><style>bad</style></title></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('<style>bad</style>'), `Expected closed <style> inside an SVG title to be preserved verbatim. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG title to render. Got: ${html}`);
+		});
+
+		test('Escapes a raw-text element inside an SVG foreignObject', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><foreignObject><style>bad</foreignObject></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> inside an SVG foreignObject to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the foreignObject to render. Got: ${html}`);
+		});
+
+		test('Preserves a style directly inside an SVG element', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><style>bad</style></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('<style>bad</style>'), `Expected <style> directly inside <svg> to be preserved verbatim. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
 	});
 
 	suite('image-caching', () => {

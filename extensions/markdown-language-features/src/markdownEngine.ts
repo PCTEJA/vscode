@@ -535,32 +535,29 @@ export class MarkdownItEngine implements IMdParser {
 				}
 				return scriptStateChanges;
 			};
+			// Results of the character-level script scan, cached by the
+			// position the scan started at. The scan's result depends only
+			// on that start position (it always begins in plain script
+			// data), so repeated openers before the same state change share
+			// one scan instead of each rescanning the suffix.
+			const scriptFallbackCache = new Map<number, number>();
 
-			// Returns the index of the end tag closing `tagName`, searching
-			// from `from`, or -1 if there is none.
-			const findEndTag = (tagName: string, from: number): number => {
-				if (tagName !== 'script') {
-					return binarySearchFirst(closeTagPositions(tagName), from);
-				}
-				// Fast path: with no `<!--` or `-->` at or after `from`, the
-				// script state machine stays in plain script data, where the
-				// first `</script>` is the closing tag.
-				if (binarySearchFirst(getScriptStateChanges(), from) === -1) {
-					return binarySearchFirst(closeTagPositions('script'), from);
-				}
-				// Script data follows the HTML tokenizer's character-level
-				// states, including the dash states. `<!--` enters the
-				// escaped dash-dash state (or the double-escaped dash-dash
-				// state when already double-escaped); a `>` there returns to
-				// ordinary script data, a `-` stays, and anything else enters
-				// the escaped (or double-escaped) state. A `-` in the escaped
-				// or double-escaped state enters the corresponding dash
-				// state. A <script> start tag in the escaped state enters the
-				// double-escaped state, and a </script> there only leaves the
-				// double-escaped state. Apparent tags are state transitions,
-				// not tag tokens: their apparent attributes are data.
+			// Script data follows the HTML tokenizer's character-level
+			// states, including the dash states. `<!--` enters the
+			// escaped dash-dash state (or the double-escaped dash-dash
+			// state when already double-escaped); a `>` there returns to
+			// ordinary script data, a `-` stays, and anything else enters
+			// the escaped (or double-escaped) state. A `-` in the escaped
+			// or double-escaped state enters the corresponding dash
+			// state. A <script> start tag in the escaped state enters the
+			// double-escaped state, and a </script> there only leaves the
+			// double-escaped state. Apparent tags are state transitions,
+			// not tag tokens: their apparent attributes are data.
+			// Returns the index of the </script> closing the element, or
+			// -1 if there is none.
+			const scanScriptFrom = (start: number): number => {
 				let state: 'data' | 'escaped' | 'double' | 'escDash' | 'escDashDash' | 'dblDash' | 'dblDashDash' = 'data';
-				let j = from;
+				let j = start;
 				while (j < html.length) {
 					if (html.startsWith('<!--', j)) {
 						state = (state === 'double' || state === 'dblDash' || state === 'dblDashDash') ? 'dblDashDash' : 'escDashDash';
@@ -643,6 +640,42 @@ export class MarkdownItEngine implements IMdParser {
 					j++;
 				}
 				return -1;
+			};
+
+			// Returns the index of the end tag closing `tagName`, searching
+			// from `from`, or -1 if there is none.
+			const findEndTag = (tagName: string, from: number): number => {
+				if (tagName !== 'script') {
+					return binarySearchFirst(closeTagPositions(tagName), from);
+				}
+				// If there is no `</script>` at or after `from`, the state
+				// machine can never return one, so there is no closing tag.
+				const closePos = binarySearchFirst(closeTagPositions('script'), from);
+				if (closePos === -1) {
+					return -1;
+				}
+				// Fast path: the first `</script>` is the closing tag when
+				// it precedes the first `<!--` or `-->` at or after `from`,
+				// because the state machine stays in plain script data up
+				// to that point.
+				const changePos = binarySearchFirst(getScriptStateChanges(), from);
+				if (changePos === -1 || closePos < changePos) {
+					return closePos;
+				}
+				// A state change precedes the first `</script>`, so the
+				// character-level scan is needed. It starts at the first
+				// state change, not at `from`: nothing before it can change
+				// the state (no `</script>` and no `<!--`/`-->` precede it),
+				// so starting there keeps the scan proportional to the
+				// region from the first state change to the close tag, and
+				// the cached result is shared by every opener before the
+				// same state change.
+				let cached = scriptFallbackCache.get(changePos);
+				if (cached === undefined) {
+					cached = scanScriptFrom(changePos);
+					scriptFallbackCache.set(changePos, cached);
+				}
+				return cached;
 			};
 
 			// Returns the index of the `>` ending the doctype starting just
@@ -782,6 +815,34 @@ export class MarkdownItEngine implements IMdParser {
 			// Set once an unclosed raw-text opener has been escaped: the
 			// text after it was raw text, so a `<!--` there is not a comment.
 			let escapedUnclosedOpener = false;
+			// Foreign content (SVG/MathML) and HTML integration points. A
+			// raw-text element name inside a foreign element is a foreign
+			// element, not an HTML raw-text element: an SVG <title> is an
+			// HTML integration point, so a raw-text element inside it is
+			// HTML raw text and still truncates, while a <style> directly
+			// inside <svg> is a foreign element and does not. Only the
+			// foreign roots and the integration points are tracked: any
+			// other element cannot change whether the content is foreign
+			// or HTML. The stack is per token; a foreign element opened in
+			// an earlier token (for example across a blank line) is not
+			// seen here.
+			const foreignElementNames = new Set(['svg', 'math']);
+			const integrationPointNames = new Set(['foreignobject', 'desc', 'title', 'annotation-xml', 'mi', 'mo', 'mn', 'ms', 'mtext']);
+			// Open foreign elements and integration points, innermost last.
+			// The content is foreign exactly when the innermost entry is
+			// a foreign element; inside an integration point it is HTML.
+			const foreignStack: { name: string; kind: 'foreign' | 'integration' }[] = [];
+			const isForeignContent = (): boolean => {
+				const top = foreignStack[foreignStack.length - 1];
+				return top !== undefined && top.kind === 'foreign';
+			};
+			// An <annotation-xml> is an integration point only when its
+			// encoding is text/html or application/xhtml+xml.
+			const isAnnotationXmlIntegrationPoint = (tag: string): boolean => {
+				const m = /\bencoding\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s\/>]+))/i.exec(tag);
+				const encoding = m ? (m[1] ?? m[2] ?? m[3] ?? '').trim().toLowerCase() : '';
+				return encoding === 'text/html' || encoding === 'application/xhtml+xml';
+			};
 			while (i < html.length) {
 				if (html[i] !== '<') {
 					const next = html.indexOf('<', i);
@@ -885,15 +946,71 @@ export class MarkdownItEngine implements IMdParser {
 				// name than `title` and a non-ASCII space does not end a name.
 				const nameMatch = /^<\/?([^ \t\n\f\r\/>]+)/.exec(tag);
 				const tagName = nameMatch ? nameMatch[1].toLowerCase() : undefined;
-				if (!tagName || !rawTextElementNames.includes(tagName)) {
+				if (!tagName) {
 					out += tag;
 					i = tagEnd + 1;
 					continue;
 				}
-				if (tag.startsWith('</')) {
-					// A close tag with no preserved open tag before it in
-					// this token is stray: escape it.
-					out += md.utils.escapeHtml(tag);
+				const isEndTag = tag.startsWith('</');
+				const isSelfClosing = tag.endsWith('/>');
+				if (isEndTag) {
+					// Pop a matching foreign or integration-point element,
+					// and anything opened inside it.
+					let matched = -1;
+					for (let s = foreignStack.length - 1; s >= 0; s--) {
+						if (foreignStack[s].name === tagName) {
+							matched = s;
+							break;
+						}
+					}
+					if (matched !== -1) {
+						foreignStack.length = matched;
+						out += tag;
+						i = tagEnd + 1;
+						continue;
+					}
+					// A close tag for a raw-text element with no preserved
+					// open tag before it in this token is stray: escape it.
+					// In foreign content it is a stray foreign end tag, so
+					// leave it literal.
+					if (rawTextElementNames.includes(tagName) && !isForeignContent()) {
+						out += md.utils.escapeHtml(tag);
+						i = tagEnd + 1;
+						continue;
+					}
+					out += tag;
+					i = tagEnd + 1;
+					continue;
+				}
+				// Start tag.
+				if (isForeignContent()) {
+					// Inside a foreign element, a raw-text name is a
+					// foreign element, not an HTML raw-text element. An
+					// integration point re-enters HTML content; anything
+					// else stays foreign. A self-closing tag has no
+					// children, so it is not tracked.
+					if (!isSelfClosing) {
+						if (tagName === 'annotation-xml') {
+							foreignStack.push({ name: tagName, kind: isAnnotationXmlIntegrationPoint(tag) ? 'integration' : 'foreign' });
+						} else if (integrationPointNames.has(tagName)) {
+							foreignStack.push({ name: tagName, kind: 'integration' });
+						} else {
+							foreignStack.push({ name: tagName, kind: 'foreign' });
+						}
+					}
+					out += tag;
+					i = tagEnd + 1;
+					continue;
+				}
+				// HTML content.
+				if (!isSelfClosing && foreignElementNames.has(tagName)) {
+					foreignStack.push({ name: tagName, kind: 'foreign' });
+					out += tag;
+					i = tagEnd + 1;
+					continue;
+				}
+				if (!rawTextElementNames.includes(tagName)) {
+					out += tag;
 					i = tagEnd + 1;
 					continue;
 				}
