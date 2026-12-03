@@ -356,24 +356,60 @@ export class MarkdownItEngine implements IMdParser {
 		// markdown-it, and the preview's HTML parser then treats it as a
 		// raw-text element, swallowing the rest of the document as its text.
 		const rawTextElementNames = ['title', 'textarea', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext', 'script', 'style'];
+		// `plaintext` has no end tag: once it starts, everything to the end
+		// of the document is its text, so an apparent `</plaintext>` never
+		// closes it. Its opener is always escaped.
+		const unclosableRawTextElements = ['plaintext'];
 
 		// Escape a raw-text element's open tag unless its close tag follows in
 		// the same token (a properly closed element, e.g. a <style> block, is
-		// legitimate content and is left alone). The content is split into
-		// tags and text first, tracking quoted attribute values, so a `>`
-		// inside quotes never ends a tag early and tag-like text inside an
-		// attribute value is never mistaken for a tag. Text outside tags is
-		// never modified.
+		// legitimate content and is left alone, contents included). The
+		// content is split into tags and text first, tracking quoted
+		// attribute values, so a `>` inside quotes never ends a tag early
+		// and tag-like text inside an attribute value is never mistaken for
+		// a tag. Comments and declarations are opaque segments. Text outside
+		// tags is never modified. Every scanner step consumes at least one
+		// character, so the scan always terminates.
 		const escapeTruncatingRawTextTags = (html: string): string => {
 			type Segment = { text: string; tagName?: string; isClose?: boolean };
 			const segments: Segment[] = [];
 			let i = 0;
 			while (i < html.length) {
-				if (html[i] !== '<' || !/[A-Za-z\/]/.test(html[i + 1] ?? '')) {
+				if (html[i] !== '<') {
 					const next = html.indexOf('<', i);
 					const end = next === -1 ? html.length : next;
 					segments.push({ text: html.slice(i, end) });
 					i = end;
+					continue;
+				}
+				// Comment: opaque segment.
+				if (html.startsWith('<!--', i)) {
+					const end = html.indexOf('-->', i + 4);
+					if (end !== -1) {
+						segments.push({ text: html.slice(i, end + 3) });
+						i = end + 3;
+						continue;
+					}
+					segments.push({ text: '<' });
+					i++;
+					continue;
+				}
+				// Declaration or processing instruction: opaque segment.
+				if (html[i + 1] === '!' || html[i + 1] === '?') {
+					const end = html.indexOf('>', i + 2);
+					if (end !== -1) {
+						segments.push({ text: html.slice(i, end + 1) });
+						i = end + 1;
+						continue;
+					}
+					segments.push({ text: '<' });
+					i++;
+					continue;
+				}
+				// A `<` that does not start a tag (e.g. `a < b`): literal text.
+				if (!/[A-Za-z\/]/.test(html[i + 1] ?? '')) {
+					segments.push({ text: '<' });
+					i++;
 					continue;
 				}
 				// Scan a tag, skipping `>` inside quotes.
@@ -393,8 +429,7 @@ export class MarkdownItEngine implements IMdParser {
 					j++;
 				}
 				if (j >= html.length) {
-					// No complete tag (e.g. tag-like text inside an attribute
-					// value): the rest is text.
+					// No complete tag: the rest is text.
 					segments.push({ text: html.slice(i) });
 					break;
 				}
@@ -404,27 +439,39 @@ export class MarkdownItEngine implements IMdParser {
 				i = j + 1;
 			}
 
-			const openStack: string[] = [];
-			return segments.map((segment, index) => {
+			const out: string[] = [];
+			let s = 0;
+			while (s < segments.length) {
+				const segment = segments[s];
 				if (!segment.tagName || !rawTextElementNames.includes(segment.tagName)) {
-					return segment.text;
+					out.push(segment.text);
+					s++;
+					continue;
 				}
 				if (segment.isClose) {
-					const stackIndex = openStack.lastIndexOf(segment.tagName);
-					if (stackIndex === -1) {
-						return md.utils.escapeHtml(segment.text);
-					}
-					openStack.splice(stackIndex, 1);
-					return segment.text;
+					// A close tag with no preserved open tag before it in
+					// this token is stray: escape it.
+					out.push(md.utils.escapeHtml(segment.text));
+					s++;
+					continue;
 				}
-				// Open tag: preserve it only if its close tag follows in this token.
-				const closed = segments.slice(index + 1).some((later) => later.isClose && later.tagName === segment.tagName);
-				if (closed) {
-					openStack.push(segment.tagName);
-					return segment.text;
+				if (unclosableRawTextElements.includes(segment.tagName)) {
+					out.push(md.utils.escapeHtml(segment.text));
+					s++;
+					continue;
 				}
-				return md.utils.escapeHtml(segment.text);
-			}).join('');
+				// Open tag: preserve it, its contents and its close tag
+				// only if the close tag follows in this token.
+				const closeIndex = segments.findIndex((later, j) => j > s && later.isClose && later.tagName === segment.tagName);
+				if (closeIndex === -1) {
+					out.push(md.utils.escapeHtml(segment.text));
+					s++;
+					continue;
+				}
+				out.push(segments.slice(s, closeIndex + 1).map((part) => part.text).join(''));
+				s = closeIndex + 1;
+			}
+			return out.join('');
 		};
 
 		const originalInline = md.renderer.rules.html_inline;

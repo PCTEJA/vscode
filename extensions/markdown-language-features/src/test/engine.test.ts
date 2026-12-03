@@ -99,6 +99,29 @@ suite('markdown.engine', () => {
 			assert.ok(html.includes('Visible'), `Expected div content to render. Got: ${html}`);
 			assert.ok(html.includes('<h2'), `Expected heading after div to render. Got: ${html}`);
 		});
+
+		test('Renders HTML comments and comparison text', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<!-- ordinary comment -->\n\nAfter.\n\n<div>\na < b\n</div>')).html;
+			assert.ok(html.includes('<!-- ordinary comment -->'), `Expected comment to be preserved. Got: ${html}`);
+			assert.ok(html.includes('a < b'), `Expected comparison text to render. Got: ${html}`);
+			assert.ok(html.includes('After.'), `Expected paragraph to render. Got: ${html}`);
+		});
+
+		test('Preserves tag-like text inside a closed <style> element', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<style>p::after { content: "<title>"; }</style>\n\nAfter.')).html;
+			assert.ok(html.includes('<style>p::after { content: "<title>"; }</style>'), `Expected closed <style> content to be preserved verbatim. Got: ${html}`);
+			assert.ok(html.includes('After.'), `Expected paragraph after closed <style> to render. Got: ${html}`);
+		});
+
+		test('Escapes a <plaintext> opener even with an apparent closing tag', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><plaintext>foo</plaintext></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;plaintext&gt;'), `Expected <plaintext> to be escaped. Got: ${html}`);
+			assert.ok(!html.includes('<plaintext>'), `Expected no raw <plaintext> tag. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <plaintext> to render. Got: ${html}`);
+		});
 	});
 
 	suite('image-caching', () => {
