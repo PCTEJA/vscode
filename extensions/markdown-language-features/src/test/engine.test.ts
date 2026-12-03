@@ -618,6 +618,44 @@ suite('markdown.engine', () => {
 				assert.ok(Date.now() - start < 5000, `Expected unterminated ${opener} to render within 5s. Took: ${Date.now() - start}ms`);
 			}
 		});
+
+		test('Does not treat a non-breaking space as an attribute separator', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><math><annotation-xml x=1\u00a0encoding=text/html><title><div><style>bad</title></annotation-xml></math></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after a breakout div inside a non-integration annotation-xml element to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the MathML element to render. Got: ${html}`);
+		});
+
+		test('Does not treat a vertical tab as an attribute separator', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><math><annotation-xml x=1\u000bencoding=text/html><title><div><style>bad</title></annotation-xml></math></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after a breakout div inside a non-integration annotation-xml element to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the MathML element to render. Got: ${html}`);
+		});
+
+		test('Keeps a CDATA section in foreign content opaque', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><![CDATA[ > <div> ]]><title><div><style>bad</title></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after a breakout div inside an SVG title to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Does not rescan matching end tags blocked by a special HTML element', async () => {
+			const engine = createNewMarkdownEngine();
+			const input = '<div><svg><title><div>' + '<span>'.repeat(2000) + '</title>'.repeat(2000) + '\n\n## After';
+			const start = Date.now();
+			const html = (await engine.render(input)).html;
+			assert.ok(Date.now() - start < 5000, `Expected blocked end tags to render within 5s. Took: ${Date.now() - start}ms`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html.slice(0, 200)}`);
+		});
+
+		test('Does not rescan an unterminated closing-tag attribute per opener', async () => {
+			const engine = createNewMarkdownEngine();
+			const input = '<div>' + '<title>'.repeat(2000) + '</title x="' + 'a'.repeat(2000);
+			const start = Date.now();
+			await engine.render(input);
+			assert.ok(Date.now() - start < 5000, `Expected an unterminated closing-tag attribute to render within 5s. Took: ${Date.now() - start}ms`);
+		});
 	});
 
 	suite('image-caching', () => {

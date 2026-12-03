@@ -394,9 +394,14 @@ export class MarkdownItEngine implements IMdParser {
 		// in step with the stack, so an unmatched end tag is a constant
 		// time lookup instead of a rescan of the whole stack.
 		const stackNameCounts = new Map<string, number>();
+		// Increments on every stack mutation; the end-tag cache below
+		// keys its entries by this version, so a cached lookup is only
+		// reused while the stack is unchanged.
+		let stackVersion = 0;
 		const pushStack = (entry: OpenElement): void => {
 			openStack.push(entry);
 			stackNameCounts.set(entry.name, (stackNameCounts.get(entry.name) ?? 0) + 1);
+			stackVersion++;
 		};
 		const popStack = (): OpenElement | undefined => {
 			const entry = openStack.pop();
@@ -407,10 +412,14 @@ export class MarkdownItEngine implements IMdParser {
 				} else {
 					stackNameCounts.set(entry.name, count);
 				}
+				stackVersion++;
 			}
 			return entry;
 		};
 		const truncateStack = (length: number): void => {
+			if (length >= openStack.length) {
+				return;
+			}
 			for (let s = openStack.length - 1; s >= length; s--) {
 				const entry = openStack[s];
 				const count = (stackNameCounts.get(entry.name) ?? 0) - 1;
@@ -421,6 +430,7 @@ export class MarkdownItEngine implements IMdParser {
 				}
 			}
 			openStack.length = length;
+			stackVersion++;
 		};
 		const resetStack = (stack: OpenElement[]): void => {
 			openStack = stack;
@@ -428,7 +438,14 @@ export class MarkdownItEngine implements IMdParser {
 			for (const entry of stack) {
 				stackNameCounts.set(entry.name, (stackNameCounts.get(entry.name) ?? 0) + 1);
 			}
+			stackVersion++;
 		};
+		// The end-tag lookup result (matching index and whether a
+		// foreign or integration-point end tag is blocked) per tag name,
+		// valid only for the stack version it was computed at. A blocked
+		// match leaves the stack untouched, so without this cache every
+		// repeated closer would rescan the whole stack.
+		const endTagCache = new Map<string, { version: number; matched: number; blocked: boolean }>();
 		const stackHasName = (name: string): boolean => stackNameCounts.has(name);
 		// Pop foreign elements until the content is HTML again (the top
 		// is an HTML element, an integration point, or the stack is
@@ -520,16 +537,20 @@ export class MarkdownItEngine implements IMdParser {
 		// another attribute's value or inside a longer name such as
 		// `data-encoding` is not mistaken for the attribute itself, and an
 		// unquoted value may contain `/` (as in `encoding=text/html`).
+		// HTML ASCII whitespace only: a non-ASCII space (for example a
+		// non-breaking space) or a vertical tab is not an attribute
+		// separator, so it stays inside an unquoted value.
+		const isAsciiWhitespace = (c: string): boolean => c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r';
 		const getAttributeValue = (tag: string, attrName: string): string | undefined => {
 			const wanted = attrName.toLowerCase();
 			// Skip `<`, an optional `/`, and the tag name.
 			let k = tag.startsWith('</') ? 2 : 1;
-			while (k < tag.length && !/[\s\/>]/.test(tag[k])) {
+			while (k < tag.length && !isAsciiWhitespace(tag[k]) && tag[k] !== '/' && tag[k] !== '>') {
 				k++;
 			}
 			while (k < tag.length) {
 				// Skip whitespace and `/` between attributes.
-				while (k < tag.length && (/\s/.test(tag[k]) || tag[k] === '/')) {
+				while (k < tag.length && (isAsciiWhitespace(tag[k]) || tag[k] === '/')) {
 					k++;
 				}
 				if (k >= tag.length || tag[k] === '>') {
@@ -537,18 +558,18 @@ export class MarkdownItEngine implements IMdParser {
 				}
 				// Attribute name.
 				const nameStart = k;
-				while (k < tag.length && !/[\s=\/>]/.test(tag[k])) {
+				while (k < tag.length && !isAsciiWhitespace(tag[k]) && tag[k] !== '=' && tag[k] !== '/' && tag[k] !== '>') {
 					k++;
 				}
 				const name = tag.slice(nameStart, k).toLowerCase();
 				// Skip whitespace before `=`.
-				while (k < tag.length && /\s/.test(tag[k])) {
+				while (k < tag.length && isAsciiWhitespace(tag[k])) {
 					k++;
 				}
 				let value: string | undefined;
 				if (tag[k] === '=') {
 					k++;
-					while (k < tag.length && /\s/.test(tag[k])) {
+					while (k < tag.length && isAsciiWhitespace(tag[k])) {
 						k++;
 					}
 					if (tag[k] === '"') {
@@ -561,7 +582,7 @@ export class MarkdownItEngine implements IMdParser {
 						k = end === -1 ? tag.length : end + 1;
 					} else {
 						const valueStart = k;
-						while (k < tag.length && !/[\s>]/.test(tag[k])) {
+						while (k < tag.length && !isAsciiWhitespace(tag[k]) && tag[k] !== '>') {
 							k++;
 						}
 						value = tag.slice(valueStart, k);
@@ -660,7 +681,21 @@ export class MarkdownItEngine implements IMdParser {
 			// `=` starts a value only after an attribute name; an `=` at the
 			// start of an attribute name (or in the tag name) is a name
 			// character, and a quote is a value delimiter only after `=`.
+			// Results of `scanTagEnd` by starting position, including
+				// failures (`end: -1`): a repeated opener that finds the
+				// same closing tag must not rescan its unterminated quoted
+				// suffix. This cache is per token, like `html` itself.
+			const scanTagEndCache = new Map<number, { end: number; selfClosing: boolean }>();
 			const scanTagEnd = (from: number): { end: number; selfClosing: boolean } => {
+				const cached = scanTagEndCache.get(from);
+				if (cached !== undefined) {
+					return cached;
+				}
+				const result = scanTagEndUncached(from);
+				scanTagEndCache.set(from, result);
+				return result;
+			};
+			const scanTagEndUncached = (from: number): { end: number; selfClosing: boolean } => {
 				type TagState = 'tagName' | 'selfClosing' | 'beforeAttrName' | 'attrName' | 'afterAttrName' | 'beforeValue' | 'doubleQuoted' | 'singleQuoted' | 'unquoted';
 				const isWhitespace = (c: string): boolean => c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r';
 				let state: TagState = 'tagName';
@@ -1177,6 +1212,23 @@ export class MarkdownItEngine implements IMdParser {
 					i++;
 					continue;
 				}
+				// CDATA section in foreign content: opaque through `]]>`.
+				// In HTML content `<![CDATA[` is a bogus comment (handled
+				// below), but inside a foreign element its contents are not
+				// tags, so they must not be interpreted.
+				if (html.startsWith('<![CDATA[', i) && isForeignContent()) {
+					const end = html.indexOf(']]>', i + 9);
+					if (end !== -1) {
+						out += html.slice(i, end + 3);
+						i = end + 3;
+						continue;
+					}
+					// An unterminated CDATA section consumes the rest of
+					// the token.
+					out += html.slice(i);
+					i = html.length;
+					continue;
+				}
 				// Declaration or processing instruction: opaque segment.
 				if (html[i + 1] === '!' || html[i + 1] === '?') {
 					// A `<?...>` processing instruction and a `<!...>` that
@@ -1241,36 +1293,49 @@ export class MarkdownItEngine implements IMdParser {
 				}
 				const isEndTag = tag.startsWith('</');
 				if (isEndTag) {
-					// Find the matching open element. An unmatched name
-						// is a constant-time lookup, so a long run of
-						// unmatched closers does not rescan the stack.
+					// Find the matching open element, and whether an end
+					// tag for a foreign element or an integration point is
+					// blocked by a special HTML element above the match.
+					// The result is cached per tag name until the stack
+					// changes: a blocked match leaves the stack untouched,
+					// so without the cache every repeated closer would
+					// rescan the whole stack.
 					let matched = -1;
-					if (stackHasName(tagName)) {
-						for (let s = openStack.length - 1; s >= 0; s--) {
-							if (openStack[s].name === tagName) {
-								matched = s;
-								break;
-							}
-						}
-					}
-					if (matched !== -1) {
-						const entry = openStack[matched];
-						let blocked = false;
-						if (entry.ns !== 'html') {
-							// An end tag for a foreign element or an
-							// integration point is ignored while a special
-							// HTML element is open above the match: the
-							// parser stays inside that element. Inline and
-							// formatting elements, and foreign elements, do
-							// not block.
-							for (let s = openStack.length - 1; s > matched; s--) {
-								const above = openStack[s];
-								if (above.ns === 'html' && specialElementNames.has(above.name)) {
-									blocked = true;
+					let blocked = false;
+					const cachedEndTag = endTagCache.get(tagName);
+					if (cachedEndTag !== undefined && cachedEndTag.version === stackVersion) {
+						matched = cachedEndTag.matched;
+						blocked = cachedEndTag.blocked;
+					} else {
+						if (stackHasName(tagName)) {
+							for (let s = openStack.length - 1; s >= 0; s--) {
+								if (openStack[s].name === tagName) {
+									matched = s;
 									break;
 								}
 							}
 						}
+						if (matched !== -1) {
+							const entry = openStack[matched];
+							if (entry.ns !== 'html') {
+								// An end tag for a foreign element or an
+								// integration point is ignored while a
+								// special HTML element is open above the
+								// match: the parser stays inside that
+								// element. Inline and formatting elements,
+								// and foreign elements, do not block.
+								for (let s = openStack.length - 1; s > matched; s--) {
+									const above = openStack[s];
+									if (above.ns === 'html' && specialElementNames.has(above.name)) {
+										blocked = true;
+										break;
+									}
+								}
+							}
+						}
+						endTagCache.set(tagName, { version: stackVersion, matched, blocked });
+					}
+					if (matched !== -1) {
 						if (!blocked) {
 							truncateStack(matched);
 							out += tag;
@@ -1410,12 +1475,18 @@ export class MarkdownItEngine implements IMdParser {
 			'hr', 'fence', 'code_block',
 		]);
 		const originalRenderToken = md.renderer.renderToken.bind(md.renderer);
-		md.renderer.renderToken = (tokens, idx, options, env, self) => {
+		// `renderToken` is declared with three arguments; the renderer
+		// passes the environment as a fourth at runtime (from `render`),
+		// so it is an optional parameter here, and the original is called
+		// with the three arguments its declaration supports (it renders
+		// the tag from the token and the options, and does not use the
+		// environment).
+		md.renderer.renderToken = (tokens, idx, options, env?: unknown) => {
 			if (env !== undefined && env !== null && blockBreakoutTokenTypes.has(tokens[idx].type)) {
 				ensureRenderStack(env);
 				applyBreakout();
 			}
-			return originalRenderToken(tokens, idx, options, env, self);
+			return originalRenderToken(tokens, idx, options);
 		};
 
 		const originalInline = md.renderer.rules.html_inline;
@@ -1443,7 +1514,7 @@ export class MarkdownItEngine implements IMdParser {
 		};
 
 		const originalBlock = md.renderer.rules.html_block;
-		const myHtmlBlock = (tokens, idx, options, env, self) => {
+		const myHtmlBlock: MarkdownIt.Renderer.RenderRule = (tokens, idx, options, env, self) => {
 			const token = tokens[idx];
 			ensureRenderStack(env);
 			// The previous block's inline scope (if any) is over.
