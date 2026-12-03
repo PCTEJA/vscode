@@ -144,6 +144,52 @@ suite('markdown.engine', () => {
 			assert.ok(html.includes(`<style>p::after { content: '<a title="'; }</style>`), `Expected closed <style> content to be preserved verbatim. Got: ${html}`);
 			assert.ok(html.includes('After.'), `Expected paragraph after closed <style> to render. Got: ${html}`);
 		});
+
+		test('Does not treat </title\u00A0> as a title closer', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><title>foo</title\u00A0></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> to be escaped. Got: ${html}`);
+			assert.ok(!html.includes('<title>'), `Expected no raw <title> tag. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Does not let an abruptly closed empty comment hide a raw-text close tag', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><!--><title>bad<!-- --></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Does not let --!> hide a raw-text close tag', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><!-- --!><title>bad</div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Does not let a quote in an unquoted attribute value hide a tag', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render(`<div data-x=abc'><title>bad</div>\n\n## After`)).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Does not treat the first </script> as closing a double-escaped script', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<script><!--<script></script>\n\n## After')).html;
+			assert.ok(html.includes('&lt;script&gt;'), `Expected <script> opener to be escaped. Got: ${html}`);
+			// The <!-- was script text, not a comment: it must be escaped too,
+			// or it would start a comment that swallows the rest.
+			assert.ok(html.includes('&lt;!--'), `Expected <!-- after the escaped opener to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <script> to render. Got: ${html}`);
+		});
+
+		test('Preserves a double-escaped script that does close', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<script><!--<script></script></script>\n\n## After')).html;
+			assert.ok(html.includes('<script><!--<script></script></script>'), `Expected double-escaped <script> span to be preserved verbatim. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <script> to render. Got: ${html}`);
+		});
 	});
 
 	suite('image-caching', () => {

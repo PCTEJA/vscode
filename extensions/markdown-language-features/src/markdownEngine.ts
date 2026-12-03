@@ -368,34 +368,132 @@ export class MarkdownItEngine implements IMdParser {
 		// located directly in the remaining raw text — intervening comments,
 		// attributes and tags are not interpreted, because the parser treats
 		// raw-text contents as plain text. Tag names must end at an HTML
-		// tag-name delimiter (whitespace, `/` or `>`), so `</title:bar>` is
-		// not a title closer. Comments and declarations are opaque segments.
-		// Text outside tags is never modified. Every scanner step consumes
-		// at least one character, so the scan always terminates.
+		// tag-name delimiter (ASCII whitespace, `/` or `>`), so `</title:bar>`
+		// is not a title closer and a non-ASCII space does not end a name.
+		// Comments end at --> or --!> and include the abrupt empty forms
+		// <!--> and <!--->. A quote starts a quoted attribute value only
+		// after `=`, so a quote in an unquoted value is literal. For
+		// <script>, the parser's escaped and double-escaped states apply:
+		// `<!--` enters the escaped state, a <script> start tag inside it
+		// enters the double-escaped state, and a </script> there only leaves
+		// the double-escaped state instead of closing the element. Comments
+		// and declarations are opaque segments. Text outside tags is never
+		// modified. Every scanner step consumes at least one character, so
+		// the scan always terminates.
 		const escapeTruncatingRawTextTags = (html: string): string => {
 			// Returns the index of the `>` ending the tag starting at `from`,
-			// skipping `>` inside quotes, or -1 if the tag is unterminated.
+			// or -1 if the tag is unterminated. Follows the HTML tokenizer's
+			// attribute states: a quote starts a quoted value only after `=`,
+			// and a quote inside an unquoted value is literal text.
 			const scanTagEnd = (from: number): number => {
-				let k = from + 1;
-				let quote: string | undefined;
+				let state: 'tag' | 'beforeValue' | 'doubleQuoted' | 'singleQuoted' | 'unquoted' = 'tag';
+				let k = from;
 				while (k < html.length) {
 					const c = html[k];
-					if (quote) {
-						if (c === quote) {
-							quote = undefined;
+					if (state === 'doubleQuoted') {
+						if (c === '"') {
+							state = 'tag';
 						}
-					} else if (c === '"' || c === "'") {
-						quote = c;
-					} else if (c === '>') {
-						return k;
+					} else if (state === 'singleQuoted') {
+						if (c === "'") {
+							state = 'tag';
+						}
+					} else if (state === 'unquoted') {
+						if (c === '>') {
+							return k;
+						}
+						if (c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r') {
+							state = 'tag';
+						}
+					} else if (state === 'beforeValue') {
+						if (c === '"') {
+							state = 'doubleQuoted';
+						} else if (c === "'") {
+							state = 'singleQuoted';
+						} else if (c === '>') {
+							return k;
+						} else if (c !== ' ' && c !== '\t' && c !== '\n' && c !== '\f' && c !== '\r') {
+							state = 'unquoted';
+						}
+					} else {
+						if (c === '>') {
+							return k;
+						}
+						if (c === '=') {
+							state = 'beforeValue';
+						}
 					}
 					k++;
 				}
 				return -1;
 			};
 
+			// Returns the index of the end tag closing `tagName`, searching
+			// from `from`, or -1 if there is none.
+			const findEndTag = (tagName: string, from: number): number => {
+				if (tagName !== 'script') {
+					const closeRe = new RegExp(`</${tagName}(?=[ \\t\\n\\f\\r/>])`, 'i');
+					const closeMatch = closeRe.exec(html.slice(from));
+					return closeMatch ? from + closeMatch.index : -1;
+				}
+				let escaped = false;
+				let doubleEscaped = false;
+				let j = from;
+				while (j < html.length) {
+					if (html.startsWith('<!--', j)) {
+						if (!doubleEscaped) {
+							escaped = true;
+						}
+						j += 4;
+						continue;
+					}
+					if (html[j] === '<') {
+						const nameMatch = /^<\/?([^ \t\n\f\r\/>]+)/.exec(html.slice(j));
+						if (nameMatch) {
+							const name = nameMatch[1].toLowerCase();
+							const isEnd = html[j + 1] === '/';
+							if (name === 'script') {
+								if (isEnd) {
+									if (doubleEscaped) {
+										doubleEscaped = false;
+										const tagEnd = scanTagEnd(j);
+										if (tagEnd === -1) {
+											return -1;
+										}
+										j = tagEnd + 1;
+										continue;
+									}
+									return j;
+								}
+								if (escaped && !doubleEscaped) {
+									doubleEscaped = true;
+								}
+							}
+							if (escaped) {
+								// Inside the escaped state every tag is
+								// parsed, so skip its span: a tag-like
+								// sequence in an attribute value is not a tag.
+								const tagEnd = scanTagEnd(j);
+								if (tagEnd === -1) {
+									return -1;
+								}
+								j = tagEnd + 1;
+								continue;
+							}
+							j += nameMatch[0].length;
+							continue;
+						}
+					}
+					j++;
+				}
+				return -1;
+			};
+
 			let out = '';
 			let i = 0;
+			// Set once an unclosed raw-text opener has been escaped: the
+			// text after it was raw text, so a `<!--` there is not a comment.
+			let escapedUnclosedOpener = false;
 			while (i < html.length) {
 				if (html[i] !== '<') {
 					const next = html.indexOf('<', i);
@@ -406,10 +504,44 @@ export class MarkdownItEngine implements IMdParser {
 				}
 				// Comment: opaque segment.
 				if (html.startsWith('<!--', i)) {
-					const end = html.indexOf('-->', i + 4);
+					// Abruptly closed empty comments: <!--> and <!--->.
+					if (html[i + 4] === '>') {
+						out += html.slice(i, i + 5);
+						i += 5;
+						continue;
+					}
+					if (html[i + 4] === '-' && html[i + 5] === '>') {
+						out += html.slice(i, i + 6);
+						i += 6;
+						continue;
+					}
+					// Otherwise the comment ends at the first --> or --!>.
+					// --!> is an incorrectly closed comment, but it still
+					// ends the comment.
+					const end1 = html.indexOf('-->', i + 4);
+					const end2 = html.indexOf('--!>', i + 4);
+					let end = -1;
+					let endLength = 3;
+					if (end1 !== -1 && (end2 === -1 || end1 < end2)) {
+						end = end1;
+						endLength = 3;
+					} else if (end2 !== -1) {
+						end = end2;
+						endLength = 4;
+					}
 					if (end !== -1) {
-						out += html.slice(i, end + 3);
-						i = end + 3;
+						out += html.slice(i, end + endLength);
+						i = end + endLength;
+						continue;
+					}
+					// An unterminated `<!--` after an escaped raw-text
+					// opener was raw text, not a comment: escape it so it
+					// cannot start a comment that swallows the rest of the
+					// document. Otherwise leave it literal, as the parser
+					// would treat it as a comment start anyway.
+					if (escapedUnclosedOpener) {
+						out += '&lt;!--';
+						i += 4;
 						continue;
 					}
 					out += '<';
@@ -418,7 +550,7 @@ export class MarkdownItEngine implements IMdParser {
 				}
 				// Declaration or processing instruction: opaque segment.
 				if (html[i + 1] === '!' || html[i + 1] === '?') {
-					const end = html.indexOf('>', i + 2);
+					const end = scanTagEnd(i);
 					if (end !== -1) {
 						out += html.slice(i, end + 1);
 						i = end + 1;
@@ -441,9 +573,10 @@ export class MarkdownItEngine implements IMdParser {
 					break;
 				}
 				const tag = html.slice(i, tagEnd + 1);
-				// The name runs to the next tag-name delimiter (whitespace,
-				// `/` or `>`), so `title:bar` is a different name than `title`.
-				const nameMatch = /^<\/?([^\s\/>]+)/.exec(tag);
+				// The name runs to the next tag-name delimiter (ASCII
+				// whitespace, `/` or `>`), so `title:bar` is a different
+				// name than `title` and a non-ASCII space does not end a name.
+				const nameMatch = /^<\/?([^ \t\n\f\r\/>]+)/.exec(tag);
 				const tagName = nameMatch ? nameMatch[1].toLowerCase() : undefined;
 				if (!tagName || !rawTextElementNames.includes(tagName)) {
 					out += tag;
@@ -459,24 +592,27 @@ export class MarkdownItEngine implements IMdParser {
 				}
 				if (unclosableRawTextElements.includes(tagName)) {
 					out += md.utils.escapeHtml(tag);
+					escapedUnclosedOpener = true;
 					i = tagEnd + 1;
 					continue;
 				}
 				// Raw-text open tag: find its actual end tag directly in
 				// the remaining raw text. The name must end at a delimiter,
-				// so `</title:bar>` does not close a title.
-				const closeRe = new RegExp(`</${tagName}(?=[\\s/>])`, 'i');
-				const closeMatch = closeRe.exec(html.slice(tagEnd + 1));
-				if (!closeMatch) {
+				// so `</title:bar>` does not close a title. For <script>,
+				// the escaped and double-escaped states decide which
+				// </script> actually closes the element.
+				const closeStart = findEndTag(tagName, tagEnd + 1);
+				if (closeStart === -1) {
 					out += md.utils.escapeHtml(tag);
+					escapedUnclosedOpener = true;
 					i = tagEnd + 1;
 					continue;
 				}
-				const closeStart = tagEnd + 1 + closeMatch.index;
 				const closeEnd = scanTagEnd(closeStart);
 				if (closeEnd === -1) {
 					// Unterminated end tag: escape the opener instead.
 					out += md.utils.escapeHtml(tag);
+					escapedUnclosedOpener = true;
 					i = tagEnd + 1;
 					continue;
 				}
