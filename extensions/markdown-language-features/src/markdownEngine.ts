@@ -401,6 +401,13 @@ export class MarkdownItEngine implements IMdParser {
 		// the top special index is above the match.
 		const namePositions = new Map<string, number[]>();
 		const specialPositions: number[] = [];
+		// Indices of elements that bound HTML element scope: an end tag
+		// cannot close an element below one of these. (Empirically, a
+		// `table`, `marquee`, `object` or `applet` above the match makes
+		// the parser ignore the closer; a `p`, `section`, `td`, `caption`
+		// or `template` above it does not.)
+		const scopeBoundaryElementNames = new Set(['applet', 'html', 'table', 'marquee', 'object']);
+		const scopePositions: number[] = [];
 		const notePush = (entry: OpenElement, at: number): void => {
 			let positions = namePositions.get(entry.name);
 			if (positions === undefined) {
@@ -410,6 +417,9 @@ export class MarkdownItEngine implements IMdParser {
 			positions.push(at);
 			if (entry.ns === 'html' && specialElementNames.has(entry.name)) {
 				specialPositions.push(at);
+			}
+			if (scopeBoundaryElementNames.has(entry.name)) {
+				scopePositions.push(at);
 			}
 		};
 		const noteRemove = (entry: OpenElement): void => {
@@ -422,6 +432,9 @@ export class MarkdownItEngine implements IMdParser {
 			}
 			if (entry.ns === 'html' && specialElementNames.has(entry.name)) {
 				specialPositions.pop();
+			}
+			if (scopeBoundaryElementNames.has(entry.name)) {
+				scopePositions.pop();
 			}
 		};
 		const pushStack = (entry: OpenElement): void => {
@@ -448,6 +461,7 @@ export class MarkdownItEngine implements IMdParser {
 			openStack = stack;
 			namePositions.clear();
 			specialPositions.length = 0;
+			scopePositions.length = 0;
 			for (let s = 0; s < stack.length; s++) {
 				notePush(stack[s], s);
 			}
@@ -1237,12 +1251,12 @@ export class MarkdownItEngine implements IMdParser {
 					}
 					// An unterminated CDATA section consumes the rest of
 					// the token. But after an escaped unclosed raw-text
-					// opener it was raw-text data, so escape its `<`
-					// instead of letting it span subsequent tokens.
+					// opener it was raw-text data, so escape every `<` in
+					// the rest in one pass instead of rescanning from each
+					// one.
 					if (escapedUnclosedOpener) {
-						out += '&lt;';
-						i++;
-						continue;
+						out += html.slice(i).replace(/</g, '&lt;');
+						break;
 					}
 					out += html.slice(i);
 					i = html.length;
@@ -1266,12 +1280,11 @@ export class MarkdownItEngine implements IMdParser {
 					// once so a long run of such openers does not rescan
 					// the suffix on every one. But after an escaped
 					// unclosed raw-text opener it was raw-text data, so
-					// escape its `<` instead of letting it span subsequent
-					// tokens.
+					// escape every `<` in the rest in one pass instead of
+					// rescanning from each one.
 					if (escapedUnclosedOpener) {
-						out += '&lt;';
-						i++;
-						continue;
+						out += html.slice(i).replace(/</g, '&lt;');
+						break;
 					}
 					out += html.slice(i);
 					i = html.length;
@@ -1290,11 +1303,11 @@ export class MarkdownItEngine implements IMdParser {
 					// No `>` in the rest of the token: consume the whole
 					// remainder as this unterminated bogus comment. But
 					// after an escaped unclosed raw-text opener it was
-					// raw-text data, so escape its `<` instead.
+					// raw-text data, so escape every `<` in the rest in
+					// one pass instead of rescanning from each one.
 					if (escapedUnclosedOpener) {
-						out += '&lt;';
-						i++;
-						continue;
+						out += html.slice(i).replace(/</g, '&lt;');
+						break;
 					}
 					out += html.slice(i);
 					i = html.length;
@@ -1312,12 +1325,13 @@ export class MarkdownItEngine implements IMdParser {
 					// escaped unclosed raw-text opener, the rest was
 					// raw-text data: an unterminated tag there would
 					// become active HTML syntax spanning subsequent
-					// tokens, so escape its `<` and let the rest be
-					// processed as text.
+					// tokens. Escape every `<` in the rest in one pass
+					// instead of rescanning from each one: the tag is
+					// unterminated, so no `>` in the rest can terminate
+					// a tag, and every `<` in it is raw-text data.
 					if (escapedUnclosedOpener) {
-						out += '&lt;';
-						i++;
-						continue;
+						out += html.slice(i).replace(/</g, '&lt;');
+						break;
 					}
 					out += html.slice(i);
 					break;
@@ -1363,6 +1377,14 @@ export class MarkdownItEngine implements IMdParser {
 						const entryIsSpecialHtml = entry.ns === 'html' && specialElementNames.has(entry.name);
 						if (!entryIsSpecialHtml) {
 							blocked = specialPositions.length > 0 && specialPositions[specialPositions.length - 1] > matched;
+						}
+						// A scope boundary above the match also blocks the
+						// end tag, even when the match itself is special:
+						// a `div` below an open `table` is out of scope, so
+						// `</div>` is ignored. A `p` or `section` above the
+						// match is not a boundary, so the tag still closes.
+						if (!blocked) {
+							blocked = scopePositions.length > 0 && scopePositions[scopePositions.length - 1] > matched;
 						}
 					}
 					if (matched !== -1) {

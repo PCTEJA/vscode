@@ -705,6 +705,21 @@ suite('markdown.engine', () => {
 			const html = (await engine.render('<div><title><!bad\n\n## After')).html;
 			assert.ok(html.includes('<h2'), `Expected heading after an escaped unterminated declaration to render. Got: ${html}`);
 		});
+
+		test('Does not close a special HTML element across a table boundary', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><div><table></div></title><style>bad</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after an ignored </div> across a table to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Does not rescan repeated unterminated tags after an escaped unclosed raw-text opener', async () => {
+			const engine = createNewMarkdownEngine();
+			const input = '<div><title>' + '<a href="'.repeat(2000);
+			const start = Date.now();
+			await engine.render(input);
+			assert.ok(Date.now() - start < 5000, `Expected repeated unterminated tags to render within 5s. Took: ${Date.now() - start}ms`);
+		});
 	});
 
 	suite('image-caching', () => {
