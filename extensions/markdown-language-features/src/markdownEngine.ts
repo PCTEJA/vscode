@@ -153,6 +153,7 @@ export class MarkdownItEngine implements IMdParser {
 				this.#addLinkValidator(md);
 				this.#addNamedHeaders(md);
 				this.#addLinkRenderer(md);
+				this.#addRawTextElementRenderer(md);
 				md.use(pluginSourceMap);
 				return md;
 			})();
@@ -344,6 +345,36 @@ export class MarkdownItEngine implements IMdParser {
 			}
 			if (original) {
 				return original(tokens, idx, options, env, self);
+			} else {
+				return self.renderToken(tokens, idx, options);
+			}
+		};
+	}
+
+	#addRawTextElementRenderer(md: MarkdownIt): void {
+		const rawTextTag = /<\/?(title|textarea|xmp|iframe|noembed|noframes|plaintext|script|style)(\s[^>]*)?\/?>/gi;
+		const rawTextTagExact = /^<\/?(title|textarea|xmp|iframe|noembed|noframes|plaintext|script|style)(\s[^>]*)?\/?>$/i;
+
+		const originalInline = md.renderer.rules.html_inline;
+		md.renderer.rules.html_inline = (tokens, idx, options, env, self) => {
+			const token = tokens[idx];
+			// An `html_inline` token holds exactly one tag.
+			if (rawTextTagExact.test(token.content.trim())) {
+				token.content = md.utils.escapeHtml(token.content);
+			}
+			if (originalInline) {
+				return originalInline(tokens, idx, options, env, self);
+			} else {
+				return self.renderToken(tokens, idx, options);
+			}
+		};
+
+		const originalBlock = md.renderer.rules.html_block;
+		md.renderer.rules.html_block = (tokens, idx, options, env, self) => {
+			const token = tokens[idx];
+			token.content = token.content.replace(rawTextTag, (match) => md.utils.escapeHtml(match));
+			if (originalBlock) {
+				return originalBlock(tokens, idx, options, env, self);
 			} else {
 				return self.renderToken(tokens, idx, options);
 			}

@@ -30,6 +30,54 @@ suite('markdown.engine', () => {
 		});
 	});
 
+	suite('raw-text-elements', () => {
+		test('Renders content after a bare <title> in a paragraph', async () => {
+			const input = '# Markdown preview truncation repro\n\nThis paragraph renders.\n\nAlt text is "<title>, foto N".\n\nThis paragraph and everything below it disappear from the preview.\n\n## A heading that should be visible\n\n- list item 1\n- list item 2';
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render(input)).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> to be escaped. Got: ${html}`);
+			assert.ok(!html.includes('<title>'), `Expected no raw <title> tag. Got: ${html}`);
+			assert.ok(html.includes('This paragraph and everything below it disappear from the preview.'), `Expected paragraph after <title> to render. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+			assert.ok(html.includes('list item 1'), `Expected list after <title> to render. Got: ${html}`);
+			assert.ok(html.includes('list item 2'), `Expected list after <title> to render. Got: ${html}`);
+		});
+
+		test('Renders legitimate raw HTML', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('Line one<br>\nLine two\n\n<details open><summary>Summary</summary>\nContent\n</details>')).html;
+			assert.ok(html.includes('<br>'), `Expected <br> to render. Got: ${html}`);
+			assert.ok(html.includes('<details open>'), `Expected <details> to render. Got: ${html}`);
+			assert.ok(html.includes('Content'), `Expected details content to render. Got: ${html}`);
+		});
+
+		for (const tag of ['textarea', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext', 'script', 'style']) {
+			test(`Escapes bare <${tag}> so the following paragraph renders`, async () => {
+				const engine = createNewMarkdownEngine();
+				const html = (await engine.render(`Text with <${tag}> in it.\n\nFollowing paragraph.`)).html;
+				assert.ok(!html.includes(`<${tag}`), `Expected no raw <${tag}> tag. Got: ${html}`);
+				assert.ok(html.includes(`&lt;${tag}&gt;`), `Expected <${tag}> to be escaped. Got: ${html}`);
+				assert.ok(html.includes('Following paragraph.'), `Expected paragraph after <${tag}> to render. Got: ${html}`);
+			});
+		}
+
+		test('Renders <title> inside fenced code as code', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('```\n<title>\n```')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> in code to be escaped. Got: ${html}`);
+			assert.ok(!html.includes('<title>'), `Expected no raw <title> tag. Got: ${html}`);
+			assert.ok(html.includes('<code'), `Expected code block to render. Got: ${html}`);
+		});
+
+		test('Renders a closed <title> as literal text', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('Before <title>foo</title> after.\n\nNext paragraph.')).html;
+			assert.ok(html.includes('&lt;title&gt;foo&lt;/title&gt;'), `Expected closed <title> to be escaped. Got: ${html}`);
+			assert.ok(!html.includes('<title>'), `Expected no raw <title> tag. Got: ${html}`);
+			assert.ok(html.includes('Next paragraph.'), `Expected paragraph after closed <title> to render. Got: ${html}`);
+		});
+	});
+
 	suite('image-caching', () => {
 		const input = '![](img.png) [](no-img.png) ![](http://example.org/img.png) ![](img.png) ![](./img2.png)';
 
