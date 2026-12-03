@@ -408,6 +408,29 @@ export class MarkdownItEngine implements IMdParser {
 		// or `template` above it does not.)
 		const scopeBoundaryElementNames = new Set(['applet', 'html', 'table', 'marquee', 'object']);
 		const scopePositions: number[] = [];
+		// Whether the element at `index` is in button scope (for `</p>`)
+		// or in list-item scope (for `</li>`, `</dd>`, `</dt>`): no
+		// scope boundary for that scope is open above it. Each scope is
+		// the generic scope above plus its own extra boundaries, looked
+		// up through the per-name position stacks (constant time).
+		// `select` blocks `</p>` because the parser is in select mode
+		// inside one, which has the same effect as a scope boundary.
+		const buttonScopeExtraNames = ['button', 'select', 'caption', 'td', 'th', 'template'];
+		const listItemScopeExtraNames = ['ol', 'ul', 'caption', 'td', 'th', 'template'];
+		const isInScope = (index: number, extraNames: string[]): boolean => {
+			if (scopePositions.length > 0 && scopePositions[scopePositions.length - 1] > index) {
+				return false;
+			}
+			for (const name of extraNames) {
+				const positions = namePositions.get(name);
+				if (positions !== undefined && positions.length > 0 && positions[positions.length - 1] > index) {
+					return false;
+				}
+			}
+			return true;
+		};
+		const isInButtonScope = (index: number): boolean => isInScope(index, buttonScopeExtraNames);
+		const isInListItemScope = (index: number): boolean => isInScope(index, listItemScopeExtraNames);
 		const notePush = (entry: OpenElement, at: number): void => {
 			let positions = namePositions.get(entry.name);
 			if (positions === undefined) {
@@ -621,6 +644,10 @@ export class MarkdownItEngine implements IMdParser {
 			}
 			return undefined;
 		};
+		// Start tags that implicitly close an open `p` element (when the
+		// `p` is in button scope): block-level elements that cannot be
+		// inside a paragraph.
+		const closesParagraphElementNames = new Set(['address', 'article', 'aside', 'blockquote', 'center', 'details', 'dialog', 'dir', 'div', 'dl', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'header', 'hgroup', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'listing', 'main', 'menu', 'nav', 'ol', 'p', 'plaintext', 'pre', 'section', 'summary', 'table', 'ul', 'xmp']);
 		// Start tags that break out of foreign content: the parser pops
 		// foreign elements until the content is HTML again, then handles
 		// the tag as HTML. `font` breaks out only with a color, face or
@@ -1386,6 +1413,18 @@ export class MarkdownItEngine implements IMdParser {
 						if (!blocked) {
 							blocked = scopePositions.length > 0 && scopePositions[scopePositions.length - 1] > matched;
 						}
+						// Tag-specific scopes: `</p>` uses button scope (a
+						// `button` above the `p` makes it out of scope) and
+						// `</li>`, `</dd>`, `</dt>` use list-item scope (a
+						// `ul` or `ol` above the match makes it out of
+						// scope). Other closers keep the generic scope above.
+						if (!blocked) {
+							if (tagName === 'p') {
+								blocked = !isInButtonScope(matched);
+							} else if (tagName === 'li' || tagName === 'dd' || tagName === 'dt') {
+								blocked = !isInListItemScope(matched);
+							}
+						}
 					}
 					if (matched !== -1) {
 						if (!blocked) {
@@ -1444,6 +1483,22 @@ export class MarkdownItEngine implements IMdParser {
 					out += tag;
 					i = tagEnd + 1;
 					continue;
+				}
+				// HTML content. A start tag for an element that cannot
+				// be inside a paragraph implicitly closes an open `p`
+				// (when the `p` is in button scope) before the new
+				// element is pushed: the parser generates an implied end
+				// tag for the `p`, so a later `</p>` finds no `p` to
+				// match and is ignored, leaving the new element open to
+				// block a foreign ancestor end tag.
+				if (closesParagraphElementNames.has(tagName)) {
+					const pPositions = namePositions.get('p');
+					if (pPositions !== undefined && pPositions.length > 0) {
+						const pIndex = pPositions[pPositions.length - 1];
+						if (isInButtonScope(pIndex)) {
+							truncateStack(pIndex);
+						}
+					}
 				}
 				// HTML content. A `mglyph` or `malignmark` inside a
 					// MathML text integration point stays in the MathML

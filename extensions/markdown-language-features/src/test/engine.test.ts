@@ -720,6 +720,29 @@ suite('markdown.engine', () => {
 			await engine.render(input);
 			assert.ok(Date.now() - start < 5000, `Expected repeated unterminated tags to render within 5s. Took: ${Date.now() - start}ms`);
 		});
+
+		test('Does not close a paragraph across a button', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><p><button></p></title><style>bad</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after an ignored </p> across a button to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Does not close a list item across a nested list', async () => {
+			const engine = createNewMarkdownEngine();
+			for (const list of ['ul', 'ol']) {
+				const html = (await engine.render('<div><svg><title><li><' + list + '></li></title><style>bad</svg></div>\n\n## After')).html;
+				assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after an ignored </li> across a ${list} to be escaped. Got: ${html}`);
+				assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+			}
+		});
+
+		test('Closes a paragraph implicitly when a section starts', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><p><section></p></title><style>bad</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after an implicitly closed paragraph to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
 	});
 
 	suite('image-caching', () => {
