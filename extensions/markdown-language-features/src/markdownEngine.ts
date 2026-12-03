@@ -371,39 +371,47 @@ export class MarkdownItEngine implements IMdParser {
 		// tag-name delimiter (ASCII whitespace, `/` or `>`), so `</title:bar>`
 		// is not a title closer and a non-ASCII space does not end a name.
 		// Comments end at --> or --!> and include the abrupt empty forms
-		// <!--> and <!--->. A quote starts a quoted attribute value only
-		// after `=`, so a quote in an unquoted value is literal. For
-		// <script>, the parser's escaped and double-escaped states apply:
-		// `<!--` enters the escaped state, a <script> start tag inside it
-		// enters the double-escaped state, and a </script> there only leaves
-		// the double-escaped state instead of closing the element. Comments
-		// and declarations are opaque segments. Text outside tags is never
+		// <!--> and <!--->. A `<?...>` processing instruction and a `<!...>`
+		// that is not a comment or a doctype are bogus comments ending at
+		// the first `>`, whatever quotes they contain. For <script>, the
+		// parser's character-level escaped and double-escaped states apply:
+		// `<!--` enters the escaped state, `-->` leaves it (or leaves the
+		// double-escaped state, back to escaped), a <script> start tag in
+		// the escaped state enters the double-escaped state, and a
+		// </script> there only leaves the double-escaped state. Other tags
+		// in script data are plain text and are not skipped, so a <script>
+		// or </script> inside one is still detected. Comments and
+		// declarations are opaque segments. Text outside tags is never
 		// modified. Every scanner step consumes at least one character, so
 		// the scan always terminates.
 		const escapeTruncatingRawTextTags = (html: string): string => {
 			// Returns the index of the `>` ending the tag starting at `from`,
 			// or -1 if the tag is unterminated. Follows the HTML tokenizer's
-			// attribute states: a quote starts a quoted value only after `=`,
-			// and a quote inside an unquoted value is literal text.
+			// tag states: the tag name, then attribute names and values. An
+			// `=` starts a value only after an attribute name; an `=` at the
+			// start of an attribute name (or in the tag name) is a name
+			// character, and a quote is a value delimiter only after `=`.
 			const scanTagEnd = (from: number): number => {
-				let state: 'tag' | 'beforeValue' | 'doubleQuoted' | 'singleQuoted' | 'unquoted' = 'tag';
+				type TagState = 'tagName' | 'beforeAttrName' | 'attrName' | 'afterAttrName' | 'beforeValue' | 'doubleQuoted' | 'singleQuoted' | 'unquoted';
+				const isWhitespace = (c: string): boolean => c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r';
+				let state: TagState = 'tagName';
 				let k = from;
 				while (k < html.length) {
 					const c = html[k];
 					if (state === 'doubleQuoted') {
 						if (c === '"') {
-							state = 'tag';
+							state = 'beforeAttrName';
 						}
 					} else if (state === 'singleQuoted') {
 						if (c === "'") {
-							state = 'tag';
+							state = 'beforeAttrName';
 						}
 					} else if (state === 'unquoted') {
 						if (c === '>') {
 							return k;
 						}
-						if (c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r') {
-							state = 'tag';
+						if (isWhitespace(c)) {
+							state = 'beforeAttrName';
 						}
 					} else if (state === 'beforeValue') {
 						if (c === '"') {
@@ -412,15 +420,44 @@ export class MarkdownItEngine implements IMdParser {
 							state = 'singleQuoted';
 						} else if (c === '>') {
 							return k;
-						} else if (c !== ' ' && c !== '\t' && c !== '\n' && c !== '\f' && c !== '\r') {
+						} else if (!isWhitespace(c)) {
 							state = 'unquoted';
 						}
-					} else {
+					} else if (state === 'tagName') {
+						if (c === '>') {
+							return k;
+						}
+						if (isWhitespace(c)) {
+							state = 'beforeAttrName';
+						}
+					} else if (state === 'beforeAttrName') {
+						if (c === '>') {
+							return k;
+						}
+						if (!isWhitespace(c) && c !== '/') {
+							state = 'attrName';
+						}
+					} else if (state === 'attrName') {
+						if (c === '>') {
+							return k;
+						}
+						if (isWhitespace(c)) {
+							state = 'afterAttrName';
+						} else if (c === '/') {
+							state = 'beforeAttrName';
+						} else if (c === '=') {
+							state = 'beforeValue';
+						}
+					} else { // afterAttrName
 						if (c === '>') {
 							return k;
 						}
 						if (c === '=') {
 							state = 'beforeValue';
+						} else if (c === '/') {
+							state = 'beforeAttrName';
+						} else if (!isWhitespace(c)) {
+							state = 'attrName';
 						}
 					}
 					k++;
@@ -447,32 +484,40 @@ export class MarkdownItEngine implements IMdParser {
 						j += 4;
 						continue;
 					}
+					if (html.startsWith('-->', j)) {
+						if (doubleEscaped) {
+							doubleEscaped = false;
+						} else if (escaped) {
+							escaped = false;
+						}
+						j += 3;
+						continue;
+					}
 					if (html[j] === '<') {
 						const nameMatch = /^<\/?([^ \t\n\f\r\/>]+)/.exec(html.slice(j));
-						if (nameMatch) {
-							const name = nameMatch[1].toLowerCase();
+						if (nameMatch && nameMatch[1].toLowerCase() === 'script') {
 							const isEnd = html[j + 1] === '/';
-							if (name === 'script') {
-								if (isEnd) {
-									if (doubleEscaped) {
-										doubleEscaped = false;
-										const tagEnd = scanTagEnd(j);
-										if (tagEnd === -1) {
-											return -1;
-										}
-										j = tagEnd + 1;
-										continue;
+							if (isEnd) {
+								if (doubleEscaped) {
+									doubleEscaped = false;
+									const tagEnd = scanTagEnd(j);
+									if (tagEnd === -1) {
+										return -1;
 									}
-									return j;
+									j = tagEnd + 1;
+									continue;
 								}
-								if (escaped && !doubleEscaped) {
-									doubleEscaped = true;
-								}
+								return j;
 							}
 							if (escaped) {
-								// Inside the escaped state every tag is
-								// parsed, so skip its span: a tag-like
-								// sequence in an attribute value is not a tag.
+								// A <script> start tag is a real tag token
+								// in the escaped states, so skip its span: a
+								// tag-like sequence in its attribute value
+								// is not a tag. In plain script data it is
+								// text and is not skipped.
+								if (!doubleEscaped) {
+									doubleEscaped = true;
+								}
 								const tagEnd = scanTagEnd(j);
 								if (tagEnd === -1) {
 									return -1;
@@ -480,9 +525,10 @@ export class MarkdownItEngine implements IMdParser {
 								j = tagEnd + 1;
 								continue;
 							}
-							j += nameMatch[0].length;
-							continue;
 						}
+						// Any other tag in script data is plain text: do not
+						// skip it, so a <script> or </script> inside it is
+						// still detected.
 					}
 					j++;
 				}
@@ -550,7 +596,13 @@ export class MarkdownItEngine implements IMdParser {
 				}
 				// Declaration or processing instruction: opaque segment.
 				if (html[i + 1] === '!' || html[i + 1] === '?') {
-					const end = scanTagEnd(i);
+					// A `<?...>` processing instruction and a `<!...>` that
+					// is not a comment or a doctype are bogus comments: they
+					// end at the first `>`, whatever quotes they contain.
+					// A doctype keeps the tag scanner, which follows the
+					// attribute states.
+					const isDoctype = html[i + 1] === '!' && /^<!doctype(?=[ \t\n\f\r/>])/i.test(html.slice(i));
+					const end = isDoctype ? scanTagEnd(i) : html.indexOf('>', i + 2);
 					if (end !== -1) {
 						out += html.slice(i, end + 1);
 						i = end + 1;
