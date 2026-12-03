@@ -647,7 +647,7 @@ export class MarkdownItEngine implements IMdParser {
 		// Start tags that implicitly close an open `p` element (when the
 		// `p` is in button scope): block-level elements that cannot be
 		// inside a paragraph.
-		const closesParagraphElementNames = new Set(['address', 'article', 'aside', 'blockquote', 'center', 'details', 'dialog', 'dir', 'div', 'dl', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'header', 'hgroup', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'listing', 'main', 'menu', 'nav', 'ol', 'p', 'plaintext', 'pre', 'section', 'summary', 'table', 'ul', 'xmp']);
+		const closesParagraphElementNames = new Set(['address', 'article', 'aside', 'blockquote', 'center', 'dd', 'details', 'dialog', 'dir', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'header', 'hgroup', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li', 'listing', 'main', 'menu', 'nav', 'ol', 'p', 'plaintext', 'pre', 'section', 'summary', 'table', 'ul', 'xmp']);
 		// Start tags that break out of foreign content: the parser pops
 		// foreign elements until the content is HTML again, then handles
 		// the tag as HTML. `font` breaks out only with a color, face or
@@ -1421,7 +1421,11 @@ export class MarkdownItEngine implements IMdParser {
 						if (!blocked) {
 							if (tagName === 'p') {
 								blocked = !isInButtonScope(matched);
-							} else if (tagName === 'li' || tagName === 'dd' || tagName === 'dt') {
+							} else if (tagName === 'li') {
+								// Only `</li>` uses list-item scope. `</dd>`
+								// and `</dt>` use ordinary element scope, so
+								// a `ul` or `ol` above them does not block the
+								// closer.
 								blocked = !isInListItemScope(matched);
 							}
 						}
@@ -1484,14 +1488,17 @@ export class MarkdownItEngine implements IMdParser {
 					i = tagEnd + 1;
 					continue;
 				}
-				// HTML content. A start tag for an element that cannot
-				// be inside a paragraph implicitly closes an open `p`
-				// (when the `p` is in button scope) before the new
-				// element is pushed: the parser generates an implied end
-				// tag for the `p`, so a later `</p>` finds no `p` to
-				// match and is ignored, leaving the new element open to
-				// block a foreign ancestor end tag.
-				if (closesParagraphElementNames.has(tagName)) {
+				// Implicit closures, applied only when the start tag is
+				// actually emitted as HTML. A start tag for an element
+				// that cannot be inside a paragraph implicitly closes an
+				// open `p` (when the `p` is in button scope); a new
+				// `<li>` closes the previous `<li>`, and a `<dt>` or
+				// `<dd>` closes the previous `<dt>` or `<dd>` (when in
+				// list-item scope). An escaped raw-text opener is literal
+				// text, not an element, so it closes nothing: these run
+				// below, at the point where the tag is known to be
+				// emitted, not here.
+				const closeParagraphIfOpen = (): void => {
 					const pPositions = namePositions.get('p');
 					if (pPositions !== undefined && pPositions.length > 0) {
 						const pIndex = pPositions[pPositions.length - 1];
@@ -1499,7 +1506,26 @@ export class MarkdownItEngine implements IMdParser {
 							truncateStack(pIndex);
 						}
 					}
-				}
+				};
+				const closeListItemIfOpen = (): void => {
+					const liPositions = namePositions.get('li');
+					if (liPositions !== undefined && liPositions.length > 0) {
+						const liIndex = liPositions[liPositions.length - 1];
+						if (isInListItemScope(liIndex)) {
+							truncateStack(liIndex);
+						}
+					}
+				};
+				const closeDefinitionIfOpen = (): void => {
+					const dtPositions = namePositions.get('dt');
+					const ddPositions = namePositions.get('dd');
+					const dtIndex = dtPositions !== undefined && dtPositions.length > 0 ? dtPositions[dtPositions.length - 1] : -1;
+					const ddIndex = ddPositions !== undefined && ddPositions.length > 0 ? ddPositions[ddPositions.length - 1] : -1;
+					const index = Math.max(dtIndex, ddIndex);
+					if (index !== -1 && isInListItemScope(index)) {
+						truncateStack(index);
+					}
+				};
 				// HTML content. A `mglyph` or `malignmark` inside a
 					// MathML text integration point stays in the MathML
 					// namespace (the HTML parser's MathML text
@@ -1527,6 +1553,20 @@ export class MarkdownItEngine implements IMdParser {
 					// self-closing solidus is ignored for non-void HTML
 					// elements, so `<div/>` is an open div; void elements
 					// are never pushed, so they never block an end tag.
+					// Implicit closures run first: a block-level start tag
+					// closes an open `p`, a new `<li>` closes the previous
+					// `<li>`, and a `<dt>` or `<dd>` closes the previous
+					// `<dt>` or `<dd>`. A void element such as `<hr>` is
+					// still emitted as HTML, so it closes a `p` even
+					// though it is never pushed.
+					if (closesParagraphElementNames.has(tagName)) {
+						closeParagraphIfOpen();
+					}
+					if (tagName === 'li') {
+						closeListItemIfOpen();
+					} else if (tagName === 'dt' || tagName === 'dd') {
+						closeDefinitionIfOpen();
+					}
 					if (!voidElementNames.has(tagName)) {
 						pushStack({ name: tagName, ns: 'html', integration: false });
 					}
@@ -1561,6 +1601,14 @@ export class MarkdownItEngine implements IMdParser {
 					continue;
 				}
 				// Preserve the open tag, its contents and its close tag.
+				// A preserved raw-text element is emitted as HTML, so it
+				// closes an open `p` when its name is a paragraph-closing
+				// one (only `xmp` among the raw-text elements can be
+				// preserved). An escaped opener is literal text and
+				// closes nothing, so the closure runs only here.
+				if (closesParagraphElementNames.has(tagName)) {
+					closeParagraphIfOpen();
+				}
 				out += html.slice(i, closeEnd + 1);
 				i = closeEnd + 1;
 			}

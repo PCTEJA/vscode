@@ -743,6 +743,47 @@ suite('markdown.engine', () => {
 			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after an implicitly closed paragraph to be escaped. Got: ${html}`);
 			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
 		});
+
+		test('Closes a paragraph implicitly when a list item starts', async () => {
+			const engine = createNewMarkdownEngine();
+			for (const tag of ['li', 'dd', 'dt']) {
+				const html = (await engine.render('<div><svg><title><p><' + tag + '></p></title><style>bad</svg></div>\n\n## After')).html;
+				assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after an implicitly closed paragraph to be escaped. Got: ${html}`);
+				assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+			}
+		});
+
+		test('Does not close a paragraph for an escaped raw-text opener', async () => {
+			const engine = createNewMarkdownEngine();
+			for (const tag of ['xmp', 'plaintext']) {
+				const html = (await engine.render('<div><svg><title><p><' + tag + '></title><style>bad</svg></div>\n\n## After')).html;
+				assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after an escaped ${tag} opener to be escaped. Got: ${html}`);
+				assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+			}
+		});
+
+		test('Does not apply list-item scope to definition list closers', async () => {
+			const engine = createNewMarkdownEngine();
+			for (const [tag, list] of [['dd', 'ul'], ['dt', 'ol']] as const) {
+				const html = (await engine.render('<div><svg><title><' + tag + '><' + list + '></' + tag + '></title><style/></svg></div>\n\n## After')).html;
+				assert.ok(html.includes('<style/>'), `Expected <style/> after a ${tag} closer to be preserved. Got: ${html}`);
+				assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+			}
+		});
+
+		test('Closes a list item implicitly when a new list item starts', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><li><li></li></title><style/></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('<style/>'), `Expected <style/> after an implicitly closed list item to be preserved. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Closes a definition term implicitly when a definition description starts', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><dt><dd></dd></title><style/></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('<style/>'), `Expected <style/> after an implicitly closed definition term to be preserved. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
 	});
 
 	suite('image-caching', () => {
