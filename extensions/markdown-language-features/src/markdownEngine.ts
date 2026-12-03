@@ -390,29 +390,48 @@ export class MarkdownItEngine implements IMdParser {
 		}
 		let renderEnv: unknown = null;
 		let openStack: OpenElement[] = [];
-		// A count of each element name on the open-element stack, kept
-		// in step with the stack, so an unmatched end tag is a constant
-		// time lookup instead of a rescan of the whole stack.
-		const stackNameCounts = new Map<string, number>();
-		// Increments on every stack mutation; the end-tag cache below
-		// keys its entries by this version, so a cached lookup is only
-		// reused while the stack is unchanged.
-		let stackVersion = 0;
+		// For each element name, the indices where that name is open,
+		// most recent last; and the indices of special HTML elements,
+		// most recent last. Pushes only add to the top, so an existing
+		// element's index never changes, and a pop or truncate removes
+		// exactly the indices at or above the new length. An end-tag
+		// lookup is therefore constant time even when unrelated elements
+		// are pushed between repeated closers: the matching index is
+		// the top of the name's stack, and the end tag is blocked when
+		// the top special index is above the match.
+		const namePositions = new Map<string, number[]>();
+		const specialPositions: number[] = [];
+		const notePush = (entry: OpenElement, at: number): void => {
+			let positions = namePositions.get(entry.name);
+			if (positions === undefined) {
+				positions = [];
+				namePositions.set(entry.name, positions);
+			}
+			positions.push(at);
+			if (entry.ns === 'html' && specialElementNames.has(entry.name)) {
+				specialPositions.push(at);
+			}
+		};
+		const noteRemove = (entry: OpenElement): void => {
+			const positions = namePositions.get(entry.name);
+			if (positions !== undefined) {
+				positions.pop();
+				if (positions.length === 0) {
+					namePositions.delete(entry.name);
+				}
+			}
+			if (entry.ns === 'html' && specialElementNames.has(entry.name)) {
+				specialPositions.pop();
+			}
+		};
 		const pushStack = (entry: OpenElement): void => {
+			notePush(entry, openStack.length);
 			openStack.push(entry);
-			stackNameCounts.set(entry.name, (stackNameCounts.get(entry.name) ?? 0) + 1);
-			stackVersion++;
 		};
 		const popStack = (): OpenElement | undefined => {
 			const entry = openStack.pop();
 			if (entry !== undefined) {
-				const count = (stackNameCounts.get(entry.name) ?? 0) - 1;
-				if (count <= 0) {
-					stackNameCounts.delete(entry.name);
-				} else {
-					stackNameCounts.set(entry.name, count);
-				}
-				stackVersion++;
+				noteRemove(entry);
 			}
 			return entry;
 		};
@@ -421,32 +440,18 @@ export class MarkdownItEngine implements IMdParser {
 				return;
 			}
 			for (let s = openStack.length - 1; s >= length; s--) {
-				const entry = openStack[s];
-				const count = (stackNameCounts.get(entry.name) ?? 0) - 1;
-				if (count <= 0) {
-					stackNameCounts.delete(entry.name);
-				} else {
-					stackNameCounts.set(entry.name, count);
-				}
+				noteRemove(openStack[s]);
 			}
 			openStack.length = length;
-			stackVersion++;
 		};
 		const resetStack = (stack: OpenElement[]): void => {
 			openStack = stack;
-			stackNameCounts.clear();
-			for (const entry of stack) {
-				stackNameCounts.set(entry.name, (stackNameCounts.get(entry.name) ?? 0) + 1);
+			namePositions.clear();
+			specialPositions.length = 0;
+			for (let s = 0; s < stack.length; s++) {
+				notePush(stack[s], s);
 			}
-			stackVersion++;
 		};
-		// The end-tag lookup result (matching index and whether a
-		// foreign or integration-point end tag is blocked) per tag name,
-		// valid only for the stack version it was computed at. A blocked
-		// match leaves the stack untouched, so without this cache every
-		// repeated closer would rescan the whole stack.
-		const endTagCache = new Map<string, { version: number; matched: number; blocked: boolean }>();
-		const stackHasName = (name: string): boolean => stackNameCounts.has(name);
 		// Pop foreign elements until the content is HTML again (the top
 		// is an HTML element, an integration point, or the stack is
 		// empty). A breakout tag — a generated block wrapper, a
@@ -1296,44 +1301,27 @@ export class MarkdownItEngine implements IMdParser {
 					// Find the matching open element, and whether an end
 					// tag for a foreign element or an integration point is
 					// blocked by a special HTML element above the match.
-					// The result is cached per tag name until the stack
-					// changes: a blocked match leaves the stack untouched,
-					// so without the cache every repeated closer would
-					// rescan the whole stack.
+					// Both are constant time: the matching index is the top
+					// of the name's position stack, and the end tag is
+					// blocked when the top special index is above the
+					// match. Pushes of unrelated elements change neither,
+					// so repeated closers stay fast even when interleaved
+					// with openers.
 					let matched = -1;
 					let blocked = false;
-					const cachedEndTag = endTagCache.get(tagName);
-					if (cachedEndTag !== undefined && cachedEndTag.version === stackVersion) {
-						matched = cachedEndTag.matched;
-						blocked = cachedEndTag.blocked;
-					} else {
-						if (stackHasName(tagName)) {
-							for (let s = openStack.length - 1; s >= 0; s--) {
-								if (openStack[s].name === tagName) {
-									matched = s;
-									break;
-								}
-							}
+					const positions = namePositions.get(tagName);
+					if (positions !== undefined && positions.length > 0) {
+						matched = positions[positions.length - 1];
+						const entry = openStack[matched];
+						if (entry.ns !== 'html') {
+							// An end tag for a foreign element or an
+							// integration point is ignored while a special
+							// HTML element is open above the match: the
+							// parser stays inside that element. Inline and
+							// formatting elements, and foreign elements, do
+							// not block.
+							blocked = specialPositions.length > 0 && specialPositions[specialPositions.length - 1] > matched;
 						}
-						if (matched !== -1) {
-							const entry = openStack[matched];
-							if (entry.ns !== 'html') {
-								// An end tag for a foreign element or an
-								// integration point is ignored while a
-								// special HTML element is open above the
-								// match: the parser stays inside that
-								// element. Inline and formatting elements,
-								// and foreign elements, do not block.
-								for (let s = openStack.length - 1; s > matched; s--) {
-									const above = openStack[s];
-									if (above.ns === 'html' && specialElementNames.has(above.name)) {
-										blocked = true;
-										break;
-									}
-								}
-							}
-						}
-						endTagCache.set(tagName, { version: stackVersion, matched, blocked });
 					}
 					if (matched !== -1) {
 						if (!blocked) {

@@ -656,6 +656,15 @@ suite('markdown.engine', () => {
 			await engine.render(input);
 			assert.ok(Date.now() - start < 5000, `Expected an unterminated closing-tag attribute to render within 5s. Took: ${Date.now() - start}ms`);
 		});
+
+		test('Does not rescan blocked end tags interleaved with openers', async () => {
+			const engine = createNewMarkdownEngine();
+			const input = '<div><svg><title><div>' + '<span>'.repeat(2000) + '<i></title>'.repeat(2000) + '\n\n## After';
+			const start = Date.now();
+			const html = (await engine.render(input)).html;
+			assert.ok(Date.now() - start < 5000, `Expected interleaved openers and blocked closers to render within 5s. Took: ${Date.now() - start}ms`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html.slice(0, 200)}`);
+		});
 	});
 
 	suite('image-caching', () => {
