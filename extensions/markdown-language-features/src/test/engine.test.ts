@@ -499,6 +499,50 @@ suite('markdown.engine', () => {
 			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> inside an SVG title across a blank line to be escaped. Got: ${html}`);
 			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
 		});
+
+		test('Treats a self-closing solidus on a non-void HTML element as an open element', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><div/></title><style>bad</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after a <div/> inside an SVG title to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Enters the SVG namespace for an svg tag inside a MathML annotation-xml element', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><math><annotation-xml><svg><title><style>bad</title></svg></annotation-xml></math></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> inside an SVG title within a MathML annotation-xml element to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the MathML element to render. Got: ${html}`);
+		});
+
+		test('Treats a raw-text element inside a generated paragraph as HTML', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg>\n\nhello <title>bad\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> inside a generated paragraph to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the paragraph to render. Got: ${html}`);
+		});
+
+		test('Treats a self-closing foreign tag with attributes as closed', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title x="y"/><style>bad</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('<style>bad'), `Expected <style> after a self-closing SVG title to be preserved. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Does not let a void element block a foreign ancestor end tag', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><br></title><style>bad</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('<style>bad'), `Expected <style> after a </title> that a void element does not block to be preserved. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Does not rescan a long run of < characters inside escaped script data', async () => {
+			const engine = createNewMarkdownEngine();
+			const input = '<script><!--' + '<'.repeat(2000) + '</script>' + '\n\n## After';
+			const start = Date.now();
+			const html = (await engine.render(input)).html;
+			assert.ok(Date.now() - start < 5000, `Expected a long run of < inside escaped script data to render within 5s. Took: ${Date.now() - start}ms`);
+			assert.ok(html.includes('<h2') || html.includes('&lt;script&gt;'), `Expected the document to render. Got: ${html.slice(0, 200)}`);
+		});
 	});
 
 	suite('image-caching', () => {

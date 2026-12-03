@@ -390,12 +390,25 @@ export class MarkdownItEngine implements IMdParser {
 		}
 		let renderEnv: unknown = null;
 		let openStack: OpenElement[] = [];
+		// The inline-token stack for the block currently being rendered.
+		// Inline tokens live inside a block markdown-it wraps in a
+		// generated element (a paragraph, heading, list item, ...), which
+		// is a breakout tag, so the inline stack starts from the block
+		// stack with foreign elements popped and a placeholder HTML
+		// element for the wrapper pushed. Elements opened here are scoped
+		// to this block and do not leak into the next block.
+		let inlineTokens: unknown = null;
+		let inlineStack: OpenElement[] | null = null;
+		let savedBlockStack: OpenElement[] | null = null;
 		const ensureRenderStack = (env: unknown): void => {
 			// No environment means no render to share across: use a fresh
 			// stack per token.
 			if (env === undefined || env === null || env !== renderEnv) {
 				renderEnv = env;
 				openStack = [];
+				inlineTokens = null;
+				inlineStack = null;
+				savedBlockStack = null;
 			}
 		};
 		const isForeignContent = (): boolean => {
@@ -515,6 +528,9 @@ export class MarkdownItEngine implements IMdParser {
 		// inline and formatting elements such as span, b and em, and
 		// foreign elements, do not block.)
 		const specialElementNames = new Set(['address', 'applet', 'area', 'article', 'aside', 'base', 'basefont', 'bgsound', 'blockquote', 'body', 'br', 'button', 'caption', 'center', 'col', 'colgroup', 'dd', 'details', 'dir', 'div', 'dl', 'dt', 'embed', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'frame', 'frameset', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'header', 'hgroup', 'hr', 'html', 'iframe', 'img', 'input', 'li', 'link', 'listing', 'main', 'marquee', 'menu', 'meta', 'nav', 'noembed', 'noframes', 'noscript', 'object', 'ol', 'p', 'param', 'plaintext', 'pre', 'script', 'section', 'select', 'source', 'style', 'summary', 'table', 'tbody', 'td', 'template', 'textarea', 'tfoot', 'th', 'thead', 'title', 'tr', 'track', 'ul', 'wbr', 'xmp']);
+		// HTML void elements: the parser never pushes them, so they are
+		// never on the stack and never block an end tag for an ancestor.
+		const voidElementNames = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
 		// Integration-point names, per namespace. `annotation-xml` is an
 		// integration point only in MathML and only with an HTML encoding.
 		const svgIntegrationPointNames = new Set(['foreignobject', 'desc', 'title']);
@@ -593,7 +609,7 @@ export class MarkdownItEngine implements IMdParser {
 						}
 					} else if (state === 'unquoted') {
 						if (c === '>') {
-							return { end: k, selfClosing: state === 'selfClosing' };
+							return { end: k, selfClosing: false };
 						}
 						if (isWhitespace(c)) {
 							state = 'beforeAttrName';
@@ -604,13 +620,13 @@ export class MarkdownItEngine implements IMdParser {
 						} else if (c === "'") {
 							state = 'singleQuoted';
 						} else if (c === '>') {
-							return { end: k, selfClosing: state === 'selfClosing' };
+							return { end: k, selfClosing: false };
 						} else if (!isWhitespace(c)) {
 							state = 'unquoted';
 						}
 					} else if (state === 'tagName') {
 						if (c === '>') {
-							return { end: k, selfClosing: state === 'selfClosing' };
+							return { end: k, selfClosing: false };
 						}
 						// A `/` immediately after `<` is the end-tag marker,
 						// not a self-closing solidus; only a `/` after at
@@ -623,7 +639,7 @@ export class MarkdownItEngine implements IMdParser {
 						}
 					} else if (state === 'selfClosing') {
 						if (c === '>') {
-							return { end: k, selfClosing: state === 'selfClosing' };
+							return { end: k, selfClosing: true };
 						}
 						// Anything else reconsumes in the attribute state:
 						// a `/` followed by an attribute does not end the tag.
@@ -631,30 +647,32 @@ export class MarkdownItEngine implements IMdParser {
 						continue;
 					} else if (state === 'beforeAttrName') {
 						if (c === '>') {
-							return { end: k, selfClosing: state === 'selfClosing' };
+							return { end: k, selfClosing: false };
 						}
-						if (!isWhitespace(c) && c !== '/') {
+						if (c === '/') {
+							state = 'selfClosing';
+						} else if (!isWhitespace(c)) {
 							state = 'attrName';
 						}
 					} else if (state === 'attrName') {
 						if (c === '>') {
-							return { end: k, selfClosing: state === 'selfClosing' };
+							return { end: k, selfClosing: false };
 						}
 						if (isWhitespace(c)) {
 							state = 'afterAttrName';
 						} else if (c === '/') {
-							state = 'beforeAttrName';
+							state = 'selfClosing';
 						} else if (c === '=') {
 							state = 'beforeValue';
 						}
 					} else { // afterAttrName
 						if (c === '>') {
-							return { end: k, selfClosing: state === 'selfClosing' };
+							return { end: k, selfClosing: false };
 						}
 						if (c === '=') {
 							state = 'beforeValue';
 						} else if (c === '/') {
-							state = 'beforeAttrName';
+							state = 'selfClosing';
 						} else if (!isWhitespace(c)) {
 							state = 'attrName';
 						}
@@ -760,24 +778,28 @@ export class MarkdownItEngine implements IMdParser {
 			// Returns the index of the </script> closing the element, or
 			// -1 if there is none.
 			const scanScriptFrom = (start: number): number => {
-				let state: 'data' | 'escaped' | 'double' | 'escDash' | 'escDashDash' | 'dblDash' | 'dblDashDash' = 'data';
+				type ScriptState = 'data' | 'escaped' | 'double' | 'escDash' | 'escDashDash' | 'dblDash' | 'dblDashDash';
+				let state: ScriptState = 'data';
 				let j = start;
-				// A sticky match for the tag name at the current position.
-				// Matching against a slice of the remaining suffix would
-				// copy it on every `<`, which is quadratic in the number of
-				// tags; the sticky match reads the name in place.
-				const scriptTagNameRe = /<\/?([^ \t\n\f\r\/>]+)/y;
+				// Whether a character can end a tag name: ASCII whitespace,
+				// `/` or `>`. A missing character (past the end) is not one.
+				const isTagNameDelimiter = (c: string | undefined): boolean => c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r' || c === '/' || c === '>';
 				// The (position, state) pairs visited by this scan. When the
 				// scan returns, every pair on the path maps to that result:
 				// a later scan starting from any of them follows the same
 				// steps and returns the same result, so it stops at once.
-				const path: Array<{ j: number; state: typeof state }> = [];
+				const path: Array<{ j: number; state: ScriptState }> = [];
 				const finish = (result: number): number => {
 					for (const p of path) {
 						scriptMemo.set(p.j + ':' + p.state, result);
 					}
 					return result;
 				};
+				// Whether the scan is in double-escaped script data.
+				// (A helper, so the loop-head narrowing of `state` does
+				// not make the comparison look impossible to the type
+				// checker.)
+				const inDoubleEscaped = (s: ScriptState): boolean => s === 'double' || s === 'dblDash' || s === 'dblDashDash';
 				while (j < html.length) {
 					const key = j + ':' + state;
 					const memoised = scriptMemo.get(key);
@@ -786,12 +808,16 @@ export class MarkdownItEngine implements IMdParser {
 					}
 					path.push({ j, state });
 					if (html.startsWith('<!--', j)) {
-						state = (state === 'double' || state === 'dblDash' || state === 'dblDashDash') ? 'dblDashDash' : 'escDashDash';
+						state = inDoubleEscaped(state) ? 'dblDashDash' : 'escDashDash';
 						j += 4;
 						continue;
 					}
 					const c = html[j];
-					if (state === 'escDashDash') {
+					// Resolve the dash states for this character. `base` is
+					// the state the character is processed in; the dash
+					// states never process a character themselves.
+					let base: 'data' | 'escaped' | 'double';
+					if (state === 'escDashDash' || state === 'dblDashDash') {
 						if (c === '>') {
 							state = 'data';
 							j++;
@@ -801,63 +827,59 @@ export class MarkdownItEngine implements IMdParser {
 							j++;
 							continue;
 						}
-						state = 'escaped';
-					} else if (state === 'dblDashDash') {
-						if (c === '>') {
-							state = 'data';
-							j++;
-							continue;
-						}
+						base = state === 'escDashDash' ? 'escaped' : 'double';
+					} else if (state === 'escDash' || state === 'dblDash') {
 						if (c === '-') {
+							state = state === 'escDash' ? 'escDashDash' : 'dblDashDash';
 							j++;
 							continue;
 						}
-						state = 'double';
-					} else if (state === 'escDash') {
-						if (c === '-') {
-							state = 'escDashDash';
-							j++;
-							continue;
-						}
-						state = 'escaped';
-					} else if (state === 'dblDash') {
-						if (c === '-') {
-							state = 'dblDashDash';
-							j++;
-							continue;
-						}
-						state = 'double';
+						base = state === 'escDash' ? 'escaped' : 'double';
+					} else {
+						base = state;
 					}
-					// state is now 'data', 'escaped', or 'double'.
-					if (c === '-' && (state === 'escaped' || state === 'double')) {
-						state = state === 'escaped' ? 'escDash' : 'dblDash';
+					if (c === '-' && (base === 'escaped' || base === 'double')) {
+						state = base === 'escaped' ? 'escDash' : 'dblDash';
 						j++;
 						continue;
 					}
 					if (c === '<') {
-						scriptTagNameRe.lastIndex = j;
-						const nameMatch = scriptTagNameRe.exec(html);
-						if (nameMatch && nameMatch[1].toLowerCase() === 'script') {
-							const isEnd = html[j + 1] === '/';
+						// A script tag is recognised by a bounded literal
+						// check: `<script` or `</script` (any case) followed
+						// by a tag-name delimiter. Matching an
+						// arbitrary-length name with a regex scans a whole
+						// run of `<` characters at every position, which is
+						// quadratic for long `<` runs in escaped script data.
+						const lower7 = html.slice(j, j + 7).toLowerCase();
+						const lower8 = html.slice(j, j + 8).toLowerCase();
+						let nameLen = 0;
+						let isEnd = false;
+						if (lower8 === '</script' && isTagNameDelimiter(html[j + 8])) {
+							nameLen = 8;
+							isEnd = true;
+						} else if (lower7 === '<script' && isTagNameDelimiter(html[j + 7])) {
+							nameLen = 7;
+						}
+						if (nameLen !== 0) {
 							if (isEnd) {
-								if (state === 'double') {
+								if (base === 'double') {
 									// Leaves the double-escaped state only.
 									// Its apparent attributes are data, so
 									// keep scanning them character by
 									// character instead of skipping the tag.
 									state = 'escaped';
-									j += nameMatch[0].length;
+									j += nameLen;
 									continue;
 								}
 								return finish(j);
 							}
-							if (state === 'escaped') {
+							if (base === 'escaped') {
 								state = 'double';
 							}
 							// A start tag is a state transition only; its
 							// apparent attributes are data, so do not skip
 							// them either.
-							j += nameMatch[0].length;
+							j += nameLen;
 							continue;
 						}
 						// Any other tag in script data is plain text: do not
@@ -1216,7 +1238,15 @@ export class MarkdownItEngine implements IMdParser {
 					// content. A self-closing tag has no children, so it
 					// is not tracked.
 					if (!isSelfClosing) {
-						const ns = openStack[openStack.length - 1].ns as 'svg' | 'math';
+						// The namespace comes from the foreign element the
+						// tag is inside, except that an `svg` start tag
+						// directly inside an `annotation-xml` element enters
+						// the SVG namespace (the annotation-xml exception in
+						// the HTML parser).
+						let ns = openStack[openStack.length - 1].ns as 'svg' | 'math';
+						if (openStack[openStack.length - 1].name === 'annotation-xml' && tagName === 'svg') {
+							ns = 'svg';
+						}
 						openStack.push({ name: tagName, ns, integration: isIntegrationPoint(tagName, ns, tag) });
 					}
 					out += tag;
@@ -1232,8 +1262,11 @@ export class MarkdownItEngine implements IMdParser {
 				}
 				if (!rawTextElementNames.includes(tagName)) {
 					// An ordinary HTML element: track it, so an end tag
-					// for an ancestor above it is handled correctly.
-					if (!isSelfClosing) {
+					// for an ancestor above it is handled correctly. The
+					// self-closing solidus is ignored for non-void HTML
+					// elements, so `<div/>` is an open div; void elements
+					// are never pushed, so they never block an end tag.
+					if (!voidElementNames.has(tagName)) {
 						openStack.push({ name: tagName, ns: 'html', integration: false });
 					}
 					out += tag;
@@ -1278,6 +1311,31 @@ export class MarkdownItEngine implements IMdParser {
 			const token = tokens[idx];
 			// An `html_inline` token holds exactly one tag.
 			ensureRenderStack(env);
+			if (inlineTokens !== tokens) {
+				// A new block: the generated wrapper is a breakout tag,
+				// so start the inline stack from the block stack with
+				// foreign elements popped and a placeholder HTML element
+				// for the wrapper pushed. (The placeholder is named `p`,
+				// the commonest wrapper; every generated wrapper is a
+				// special HTML element, so the blocking behaviour is the
+				// same whichever wrapper it really is.)
+				if (savedBlockStack !== null) {
+					openStack = savedBlockStack;
+				}
+				savedBlockStack = openStack;
+				const next: OpenElement[] = [...openStack];
+				while (next.length > 0) {
+					const top = next[next.length - 1];
+					if (top.ns === 'html' || top.integration) {
+						break;
+					}
+					next.pop();
+				}
+				next.push({ name: 'p', ns: 'html', integration: false });
+				inlineStack = next;
+				inlineTokens = tokens;
+				openStack = inlineStack;
+			}
 			token.content = escapeTruncatingRawTextTags(token.content);
 			if (originalInline) {
 				return originalInline(tokens, idx, options, env, self);
@@ -1290,6 +1348,14 @@ export class MarkdownItEngine implements IMdParser {
 		md.renderer.rules.html_block = (tokens, idx, options, env, self) => {
 			const token = tokens[idx];
 			ensureRenderStack(env);
+			// The previous block's inline stack (if any) is over: restore
+			// the block-level stack before processing this block.
+			if (savedBlockStack !== null) {
+				openStack = savedBlockStack;
+				savedBlockStack = null;
+				inlineStack = null;
+				inlineTokens = null;
+			}
 			token.content = escapeTruncatingRawTextTags(token.content);
 			if (originalBlock) {
 				return originalBlock(tokens, idx, options, env, self);
