@@ -784,6 +784,36 @@ suite('markdown.engine', () => {
 			assert.ok(html.includes('<style/>'), `Expected <style/> after an implicitly closed definition term to be preserved. Got: ${html}`);
 			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
 		});
+
+		test('Does not close a list item across an intervening section', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><li><section><li></li></title><style>bad</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after a list item kept open across a section to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Closes a list item across an intervening div', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><li><div><li></li></title><style/></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('<style/>'), `Expected <style/> after a list item closed across a div to be preserved. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Closes a button implicitly when a new button starts', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><button><button></button></title><style/></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('<style/>'), `Expected <style/> after an implicitly closed button to be preserved. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Does not track table rows outside a table', async () => {
+			const engine = createNewMarkdownEngine();
+			for (const tag of ['tr', 'td']) {
+				const html = (await engine.render('<div><svg><title><' + tag + '></title><style/></svg></div>\n\n## After')).html;
+				assert.ok(html.includes('<style/>'), `Expected <style/> after an ignored ${tag} outside a table to be preserved. Got: ${html}`);
+				assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+			}
+		});
 	});
 
 	suite('image-caching', () => {

@@ -408,6 +408,12 @@ export class MarkdownItEngine implements IMdParser {
 		// or `template` above it does not.)
 		const scopeBoundaryElementNames = new Set(['applet', 'html', 'table', 'marquee', 'object']);
 		const scopePositions: number[] = [];
+		// Indices of special HTML elements other than `address`, `div`
+		// and `p`: the start-tag search for an element to close
+		// implicitly (`li`, `dt`, `dd`) stops at one of these, so the
+		// earlier element remains open. `address`, `div` and `p` do not
+		// stop the search.
+		const stoppingSpecialPositions: number[] = [];
 		// Whether the element at `index` is in button scope (for `</p>`)
 		// or in list-item scope (for `</li>`, `</dd>`, `</dt>`): no
 		// scope boundary for that scope is open above it. Each scope is
@@ -440,6 +446,9 @@ export class MarkdownItEngine implements IMdParser {
 			positions.push(at);
 			if (entry.ns === 'html' && specialElementNames.has(entry.name)) {
 				specialPositions.push(at);
+				if (entry.name !== 'address' && entry.name !== 'div' && entry.name !== 'p') {
+					stoppingSpecialPositions.push(at);
+				}
 			}
 			if (scopeBoundaryElementNames.has(entry.name)) {
 				scopePositions.push(at);
@@ -455,6 +464,9 @@ export class MarkdownItEngine implements IMdParser {
 			}
 			if (entry.ns === 'html' && specialElementNames.has(entry.name)) {
 				specialPositions.pop();
+				if (entry.name !== 'address' && entry.name !== 'div' && entry.name !== 'p') {
+					stoppingSpecialPositions.pop();
+				}
 			}
 			if (scopeBoundaryElementNames.has(entry.name)) {
 				scopePositions.pop();
@@ -485,6 +497,7 @@ export class MarkdownItEngine implements IMdParser {
 			namePositions.clear();
 			specialPositions.length = 0;
 			scopePositions.length = 0;
+			stoppingSpecialPositions.length = 0;
 			for (let s = 0; s < stack.length; s++) {
 				notePush(stack[s], s);
 			}
@@ -644,6 +657,10 @@ export class MarkdownItEngine implements IMdParser {
 			}
 			return undefined;
 		};
+		// Table-related elements that the parser ignores outside a table:
+		// they only create elements when a `table` is open. Outside one
+		// they are not tracked, so they cannot block an end tag.
+		const tableContextElementNames = new Set(['tr', 'td', 'th', 'tbody', 'thead', 'tfoot', 'caption', 'colgroup', 'col']);
 		// Start tags that implicitly close an open `p` element (when the
 		// `p` is in button scope): block-level elements that cannot be
 		// inside a paragraph.
@@ -1511,8 +1528,22 @@ export class MarkdownItEngine implements IMdParser {
 					const liPositions = namePositions.get('li');
 					if (liPositions !== undefined && liPositions.length > 0) {
 						const liIndex = liPositions[liPositions.length - 1];
-						if (isInListItemScope(liIndex)) {
+						// The search stops at an intervening special element
+						// other than `address`, `div` or `p`: if one is open
+						// above the earlier `li`, it remains open.
+						if (isInListItemScope(liIndex) && !(stoppingSpecialPositions.length > 0 && stoppingSpecialPositions[stoppingSpecialPositions.length - 1] > liIndex)) {
 							truncateStack(liIndex);
+						}
+					}
+				};
+				// A new `<button>` implicitly closes an earlier `<button>`
+				// when it is in button scope.
+				const closeButtonIfOpen = (): void => {
+					const buttonPositions = namePositions.get('button');
+					if (buttonPositions !== undefined && buttonPositions.length > 0) {
+						const buttonIndex = buttonPositions[buttonPositions.length - 1];
+						if (isInButtonScope(buttonIndex)) {
+							truncateStack(buttonIndex);
 						}
 					}
 				};
@@ -1522,7 +1553,7 @@ export class MarkdownItEngine implements IMdParser {
 					const dtIndex = dtPositions !== undefined && dtPositions.length > 0 ? dtPositions[dtPositions.length - 1] : -1;
 					const ddIndex = ddPositions !== undefined && ddPositions.length > 0 ? ddPositions[ddPositions.length - 1] : -1;
 					const index = Math.max(dtIndex, ddIndex);
-					if (index !== -1 && isInListItemScope(index)) {
+					if (index !== -1 && isInListItemScope(index) && !(stoppingSpecialPositions.length > 0 && stoppingSpecialPositions[stoppingSpecialPositions.length - 1] > index)) {
 						truncateStack(index);
 					}
 				};
@@ -1566,8 +1597,20 @@ export class MarkdownItEngine implements IMdParser {
 						closeListItemIfOpen();
 					} else if (tagName === 'dt' || tagName === 'dd') {
 						closeDefinitionIfOpen();
+					} else if (tagName === 'button') {
+						closeButtonIfOpen();
 					}
 					if (!voidElementNames.has(tagName)) {
+						// A table-related start tag outside a table is
+						// ignored by the parser, so it is not tracked.
+						// (A `table` itself always creates the context.)
+						const tablePositions = namePositions.get('table');
+						const inTable = tablePositions !== undefined && tablePositions.length > 0;
+						if (tableContextElementNames.has(tagName) && !inTable) {
+							out += tag;
+							i = tagEnd + 1;
+							continue;
+						}
 						pushStack({ name: tagName, ns: 'html', integration: false });
 					}
 					out += tag;
