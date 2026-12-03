@@ -309,6 +309,71 @@ suite('markdown.engine', () => {
 			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> to be escaped. Got: ${html}`);
 			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
 		});
+
+		test('Does not let a / in an opener hide a quoted >', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><title/x="> </title>">bad\n\n## After')).html;
+			assert.ok(html.includes('&lt;title'), `Expected <title> opener to be escaped. Got: ${html}`);
+			assert.ok(!html.includes('<title'), `Expected no raw <title> tag. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Does not let a / in a style opener hide a quoted >', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><style/x="> </style>">bad\n\n## After')).html;
+			assert.ok(html.includes('&lt;style'), `Expected <style> opener to be escaped. Got: ${html}`);
+			assert.ok(!html.includes('<style'), `Expected no raw <style> tag. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <style> to render. Got: ${html}`);
+		});
+
+		test('Preserves a title closed by a slash-delimited end tag', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><title>foo</title/x=">">\n\n## After')).html;
+			assert.ok(html.includes('<title>foo</title/x=">">'), `Expected closed <title> span to be preserved verbatim. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Preserves a title opened by a slash-then-attribute opener', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><title/x="a">foo</title></div>\n\n## After')).html;
+			assert.ok(html.includes('<title/x="a">foo</title>'), `Expected closed <title> span to be preserved verbatim. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Does not let <!--> keep the script escaped', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<script><!--><script></script><title>bad</script>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> after the closed script to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Does not let <!---> keep the script escaped', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<script><!---><script></script><title>bad</script>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> after the closed script to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Does not let <!--> keep a double-escaped script escaped', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<script><!--<script><!--></script><title>bad</script>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> after the closed script to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Does not let <!---> keep a double-escaped script escaped', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<script><!--<script><!---></script><title>bad</script>\n\n## After')).html;
+			assert.ok(html.includes('&lt;title&gt;'), `Expected <title> after the closed script to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after <title> to render. Got: ${html}`);
+		});
+
+		test('Renders the heading after many unclosed raw-text openers', async () => {
+			const engine = createNewMarkdownEngine();
+			const input = '<script>'.repeat(200) + '<title>'.repeat(200) + '\n\n## After';
+			const html = (await engine.render(input)).html;
+			assert.ok(html.includes('<h2'), `Expected heading after unclosed openers to render. Got: ${html.slice(0, 200)}`);
+		});
 	});
 
 	suite('image-caching', () => {

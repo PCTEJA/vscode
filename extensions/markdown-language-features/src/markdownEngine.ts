@@ -370,22 +370,29 @@ export class MarkdownItEngine implements IMdParser {
 		// raw-text contents as plain text. Tag names must end at an HTML
 		// tag-name delimiter (ASCII whitespace, `/` or `>`), so `</title:bar>`
 		// is not a title closer and a non-ASCII space does not end a name.
-		// Comments end at --> or --!> and include the abrupt empty forms
-		// <!--> and <!--->. A `<?...>` processing instruction, a `<!...>`
-		// that is not a comment or a doctype, and an end-tag opening not
-		// followed by an ASCII letter (other than a bare `</>`) are bogus
-		// comments ending at the first `>`, whatever quotes they contain. A
-		// doctype follows its own tokenizer states, including PUBLIC/SYSTEM
-		// identifiers and bogus-doctype handling. For <script>, the parser's
-		// character-level escaped and double-escaped states apply: `<!--`
-		// enters the escaped state, `-->` leaves both states, a <script>
-		// start tag in the escaped state enters the double-escaped state,
-		// and a </script> there only leaves the double-escaped state.
-		// Apparent tags in script data are state transitions, not tag
-		// tokens: their apparent attributes are data, so a <script>,
-		// </script> or --> inside one is still detected. Only the actual
-		// closing </script> is scanned as a tag. Comments and declarations
-		// are opaque segments. Text outside tags is never modified. Every
+		// A `/` after a tag name enters the self-closing state: a `>` ends
+		// the tag, anything else reconsumes in the attribute state, so a `/`
+		// followed by an attribute does not end the tag. Comments end at -->
+		// or --!> and include the abrupt empty forms <!--> and <!--->. A
+		// `<?...>` processing instruction, a `<!...>` that is not a comment
+		// or a doctype, and an end-tag opening not followed by an ASCII
+		// letter (other than a bare `</>`) are bogus comments ending at the
+		// first `>`, whatever quotes they contain. A doctype follows its own
+		// tokenizer states, including PUBLIC/SYSTEM identifiers and
+		// bogus-doctype handling. For <script>, the parser's character-level
+		// escaped and double-escaped states apply, including the dash
+		// states: `<!--` enters the escaped dash-dash state, a `>` there
+		// returns to ordinary script data, a `-` stays, and anything else
+		// enters the escaped state; a <script> start tag in the escaped
+		// state enters the double-escaped state, and a </script> there only
+		// leaves the double-escaped state. Apparent tags in script data are
+		// state transitions, not tag tokens: their apparent attributes are
+		// data, so a <script>, </script> or --> inside one is still
+		// detected. Only the actual closing </script> is scanned as a tag.
+		// Close-tag positions are precomputed once per token and searched by
+		// binary search, so repeated unclosed openers cost O(1) each instead
+		// of rescanning the suffix every time. Comments and declarations are
+		// opaque segments. Text outside tags is never modified. Every
 		// scanner step consumes at least one character, so the scan always
 		// terminates.
 		const escapeTruncatingRawTextTags = (html: string): string => {
@@ -396,7 +403,7 @@ export class MarkdownItEngine implements IMdParser {
 			// start of an attribute name (or in the tag name) is a name
 			// character, and a quote is a value delimiter only after `=`.
 			const scanTagEnd = (from: number): number => {
-				type TagState = 'tagName' | 'beforeAttrName' | 'attrName' | 'afterAttrName' | 'beforeValue' | 'doubleQuoted' | 'singleQuoted' | 'unquoted';
+				type TagState = 'tagName' | 'selfClosing' | 'beforeAttrName' | 'attrName' | 'afterAttrName' | 'beforeValue' | 'doubleQuoted' | 'singleQuoted' | 'unquoted';
 				const isWhitespace = (c: string): boolean => c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r';
 				let state: TagState = 'tagName';
 				let k = from;
@@ -431,9 +438,23 @@ export class MarkdownItEngine implements IMdParser {
 						if (c === '>') {
 							return k;
 						}
-						if (isWhitespace(c)) {
+						// A `/` immediately after `<` is the end-tag marker,
+						// not a self-closing solidus; only a `/` after at
+						// least one tag-name character enters the
+						// self-closing state.
+						if (c === '/' && k > from + 1) {
+							state = 'selfClosing';
+						} else if (isWhitespace(c)) {
 							state = 'beforeAttrName';
 						}
+					} else if (state === 'selfClosing') {
+						if (c === '>') {
+							return k;
+						}
+						// Anything else reconsumes in the attribute state:
+						// a `/` followed by an attribute does not end the tag.
+						state = 'beforeAttrName';
+						continue;
 					} else if (state === 'beforeAttrName') {
 						if (c === '>') {
 							return k;
@@ -469,49 +490,145 @@ export class MarkdownItEngine implements IMdParser {
 				return -1;
 			};
 
+			// Close-tag positions per raw-text element name, and the positions
+			// of script state changes (`<!--` and `-->`), precomputed once
+			// per token. The main scan calls findEndTag once per opener, and
+			// a fresh suffix search per opener is quadratic in the number of
+			// unclosed openers; these lists are searched by binary search, so
+			// repeated unclosed openers cost O(1) each.
+			const closeTagCache = new Map<string, number[]>();
+			let scriptStateChanges: number[] | undefined;
+			const binarySearchFirst = (positions: number[], from: number): number => {
+				let lo = 0;
+				let hi = positions.length;
+				while (lo < hi) {
+					const mid = (lo + hi) >> 1;
+					if (positions[mid] < from) {
+						lo = mid + 1;
+					} else {
+						hi = mid;
+					}
+				}
+				return lo < positions.length ? positions[lo] : -1;
+			};
+			const closeTagPositions = (name: string): number[] => {
+				let positions = closeTagCache.get(name);
+				if (!positions) {
+					positions = [];
+					const closeRe = new RegExp(`</${name}(?=[ \\t\\n\\f\\r/>])`, 'gi');
+					let match: RegExpExecArray | null;
+					while ((match = closeRe.exec(html)) !== null) {
+						positions.push(match.index);
+					}
+					closeTagCache.set(name, positions);
+				}
+				return positions;
+			};
+			const getScriptStateChanges = (): number[] => {
+				if (!scriptStateChanges) {
+					scriptStateChanges = [];
+					const stateRe = /<!--|-->/g;
+					let match: RegExpExecArray | null;
+					while ((match = stateRe.exec(html)) !== null) {
+						scriptStateChanges.push(match.index);
+					}
+				}
+				return scriptStateChanges;
+			};
+
 			// Returns the index of the end tag closing `tagName`, searching
 			// from `from`, or -1 if there is none.
 			const findEndTag = (tagName: string, from: number): number => {
 				if (tagName !== 'script') {
-					const closeRe = new RegExp(`</${tagName}(?=[ \\t\\n\\f\\r/>])`, 'i');
-					const closeMatch = closeRe.exec(html.slice(from));
-					return closeMatch ? from + closeMatch.index : -1;
+					return binarySearchFirst(closeTagPositions(tagName), from);
 				}
-				let escaped = false;
-				let doubleEscaped = false;
+				// Fast path: with no `<!--` or `-->` at or after `from`, the
+				// script state machine stays in plain script data, where the
+				// first `</script>` is the closing tag.
+				if (binarySearchFirst(getScriptStateChanges(), from) === -1) {
+					return binarySearchFirst(closeTagPositions('script'), from);
+				}
+				// Script data follows the HTML tokenizer's character-level
+				// states, including the dash states. `<!--` enters the
+				// escaped dash-dash state (or the double-escaped dash-dash
+				// state when already double-escaped); a `>` there returns to
+				// ordinary script data, a `-` stays, and anything else enters
+				// the escaped (or double-escaped) state. A `-` in the escaped
+				// or double-escaped state enters the corresponding dash
+				// state. A <script> start tag in the escaped state enters the
+				// double-escaped state, and a </script> there only leaves the
+				// double-escaped state. Apparent tags are state transitions,
+				// not tag tokens: their apparent attributes are data.
+				let state: 'data' | 'escaped' | 'double' | 'escDash' | 'escDashDash' | 'dblDash' | 'dblDashDash' = 'data';
 				let j = from;
 				while (j < html.length) {
 					if (html.startsWith('<!--', j)) {
-						if (!doubleEscaped) {
-							escaped = true;
-						}
+						state = (state === 'double' || state === 'dblDash' || state === 'dblDashDash') ? 'dblDashDash' : 'escDashDash';
 						j += 4;
 						continue;
 					}
-					if (html.startsWith('-->', j)) {
-						escaped = false;
-						doubleEscaped = false;
-						j += 3;
+					const c = html[j];
+					if (state === 'escDashDash') {
+						if (c === '>') {
+							state = 'data';
+							j++;
+							continue;
+						}
+						if (c === '-') {
+							j++;
+							continue;
+						}
+						state = 'escaped';
+					} else if (state === 'dblDashDash') {
+						if (c === '>') {
+							state = 'data';
+							j++;
+							continue;
+						}
+						if (c === '-') {
+							j++;
+							continue;
+						}
+						state = 'double';
+					} else if (state === 'escDash') {
+						if (c === '-') {
+							state = 'escDashDash';
+							j++;
+							continue;
+						}
+						state = 'escaped';
+					} else if (state === 'dblDash') {
+						if (c === '-') {
+							state = 'dblDashDash';
+							j++;
+							continue;
+						}
+						state = 'double';
+					}
+					// state is now 'data', 'escaped', or 'double'.
+					if (c === '-' && (state === 'escaped' || state === 'double')) {
+						state = state === 'escaped' ? 'escDash' : 'dblDash';
+						j++;
 						continue;
 					}
-					if (html[j] === '<') {
+					if (c === '<') {
 						const nameMatch = /^<\/?([^ \t\n\f\r\/>]+)/.exec(html.slice(j));
 						if (nameMatch && nameMatch[1].toLowerCase() === 'script') {
 							const isEnd = html[j + 1] === '/';
 							if (isEnd) {
-								if (doubleEscaped) {
+								if (state === 'double') {
 									// Leaves the double-escaped state only.
 									// Its apparent attributes are data, so
 									// keep scanning them character by
 									// character instead of skipping the tag.
-									doubleEscaped = false;
+									state = 'escaped';
 									j += nameMatch[0].length;
 									continue;
 								}
 								return j;
 							}
-							if (escaped && !doubleEscaped) {
-								doubleEscaped = true;
+							if (state === 'escaped') {
+								state = 'double';
 							}
 							// A start tag is a state transition only; its
 							// apparent attributes are data, so do not skip
