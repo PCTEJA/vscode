@@ -665,6 +665,46 @@ suite('markdown.engine', () => {
 			assert.ok(Date.now() - start < 5000, `Expected interleaved openers and blocked closers to render within 5s. Took: ${Date.now() - start}ms`);
 			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html.slice(0, 200)}`);
 		});
+
+		test('Does not close an ordinary HTML element across a special HTML element above it', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><span><div></span></title><style>bad</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after an ignored </span> to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Does not close a custom element across a special HTML element above it', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><custom-el><div></custom-el></title><style>bad</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after an ignored </custom-el> to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Does not rescan the stack to end each inline block', async () => {
+			const engine = createNewMarkdownEngine();
+			const input = '<div>'.repeat(5000) + '\n\n' + 'text <em>x</em>\n\n'.repeat(5000);
+			const start = Date.now();
+			await engine.render(input);
+			assert.ok(Date.now() - start < 5000, `Expected many inline blocks over a deep stack to render within 5s. Took: ${Date.now() - start}ms`);
+		});
+
+		test('Escapes an unterminated tag after an escaped unclosed raw-text opener', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><title><a href="bad\n\n## After')).html;
+			assert.ok(html.includes('<h2'), `Expected heading after an escaped unterminated tag to render. Got: ${html}`);
+		});
+
+		test('Escapes an unterminated processing instruction after an escaped unclosed raw-text opener', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><title><?bad\n\n## After')).html;
+			assert.ok(html.includes('<h2'), `Expected heading after an escaped unterminated processing instruction to render. Got: ${html}`);
+		});
+
+		test('Escapes an unterminated declaration after an escaped unclosed raw-text opener', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><title><!bad\n\n## After')).html;
+			assert.ok(html.includes('<h2'), `Expected heading after an escaped unterminated declaration to render. Got: ${html}`);
+		});
 	});
 
 	suite('image-caching', () => {

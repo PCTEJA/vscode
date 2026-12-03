@@ -479,13 +479,19 @@ export class MarkdownItEngine implements IMdParser {
 		// behaviour is the same whichever wrapper it really is.)
 		let inlineTokens: unknown = null;
 		let inlinePlaceholder: OpenElement | null = null;
+		// The index the placeholder was pushed at. It never changes
+		// while the placeholder is on the stack: pushes only add above
+		// it, and removing anything below it also removes it. So ending
+		// a block is a constant-time identity check at that index,
+		// not a search of the whole stack.
+		let inlinePlaceholderIndex = -1;
 		const endInlineBlock = (): void => {
 			if (inlinePlaceholder !== null) {
-				const at = openStack.indexOf(inlinePlaceholder);
-				if (at !== -1) {
-					truncateStack(at);
+				if (openStack[inlinePlaceholderIndex] === inlinePlaceholder) {
+					truncateStack(inlinePlaceholderIndex);
 				}
 				inlinePlaceholder = null;
+				inlinePlaceholderIndex = -1;
 			}
 			inlineTokens = null;
 		};
@@ -497,6 +503,7 @@ export class MarkdownItEngine implements IMdParser {
 				resetStack([]);
 				inlineTokens = null;
 				inlinePlaceholder = null;
+				inlinePlaceholderIndex = -1;
 			}
 		};
 		const isForeignContent = (): boolean => {
@@ -1229,7 +1236,14 @@ export class MarkdownItEngine implements IMdParser {
 						continue;
 					}
 					// An unterminated CDATA section consumes the rest of
-					// the token.
+					// the token. But after an escaped unclosed raw-text
+					// opener it was raw-text data, so escape its `<`
+					// instead of letting it span subsequent tokens.
+					if (escapedUnclosedOpener) {
+						out += '&lt;';
+						i++;
+						continue;
+					}
 					out += html.slice(i);
 					i = html.length;
 					continue;
@@ -1250,7 +1264,15 @@ export class MarkdownItEngine implements IMdParser {
 					// No `>` in the rest of the token: the whole remainder
 					// is this unterminated opaque comment. Consume it at
 					// once so a long run of such openers does not rescan
-					// the suffix on every one.
+					// the suffix on every one. But after an escaped
+					// unclosed raw-text opener it was raw-text data, so
+					// escape its `<` instead of letting it span subsequent
+					// tokens.
+					if (escapedUnclosedOpener) {
+						out += '&lt;';
+						i++;
+						continue;
+					}
 					out += html.slice(i);
 					i = html.length;
 					continue;
@@ -1266,7 +1288,14 @@ export class MarkdownItEngine implements IMdParser {
 						continue;
 					}
 					// No `>` in the rest of the token: consume the whole
-					// remainder as this unterminated bogus comment.
+					// remainder as this unterminated bogus comment. But
+					// after an escaped unclosed raw-text opener it was
+					// raw-text data, so escape its `<` instead.
+					if (escapedUnclosedOpener) {
+						out += '&lt;';
+						i++;
+						continue;
+					}
 					out += html.slice(i);
 					i = html.length;
 					continue;
@@ -1279,7 +1308,17 @@ export class MarkdownItEngine implements IMdParser {
 				}
 				const tagScan = scanTagEnd(i);
 				if (tagScan.end === -1) {
-					// No complete tag: the rest is text.
+					// No complete tag: the rest is text. But after an
+					// escaped unclosed raw-text opener, the rest was
+					// raw-text data: an unterminated tag there would
+					// become active HTML syntax spanning subsequent
+					// tokens, so escape its `<` and let the rest be
+					// processed as text.
+					if (escapedUnclosedOpener) {
+						out += '&lt;';
+						i++;
+						continue;
+					}
 					out += html.slice(i);
 					break;
 				}
@@ -1313,13 +1352,16 @@ export class MarkdownItEngine implements IMdParser {
 					if (positions !== undefined && positions.length > 0) {
 						matched = positions[positions.length - 1];
 						const entry = openStack[matched];
-						if (entry.ns !== 'html') {
-							// An end tag for a foreign element or an
-							// integration point is ignored while a special
-							// HTML element is open above the match: the
-							// parser stays inside that element. Inline and
-							// formatting elements, and foreign elements, do
-							// not block.
+						// An end tag is ignored while a special HTML element
+						// is open above the match, unless the match itself
+						// is a special HTML element (which closes normally).
+						// This applies to foreign matches and to ordinary
+						// HTML matches alike: a non-special element such as
+						// `span` cannot close across an open `div`. Inline
+						// and formatting elements, and foreign elements, do
+						// not block.
+						const entryIsSpecialHtml = entry.ns === 'html' && specialElementNames.has(entry.name);
+						if (!entryIsSpecialHtml) {
 							blocked = specialPositions.length > 0 && specialPositions[specialPositions.length - 1] > matched;
 						}
 					}
@@ -1490,6 +1532,7 @@ export class MarkdownItEngine implements IMdParser {
 				endInlineBlock();
 				applyBreakout();
 				inlinePlaceholder = { name: 'p', ns: 'html', integration: false };
+				inlinePlaceholderIndex = openStack.length;
 				pushStack(inlinePlaceholder);
 				inlineTokens = tokens;
 			}
