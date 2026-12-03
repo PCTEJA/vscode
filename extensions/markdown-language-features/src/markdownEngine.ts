@@ -361,6 +361,175 @@ export class MarkdownItEngine implements IMdParser {
 		// closes it. Its opener is always escaped.
 		const unclosableRawTextElements = ['plaintext'];
 
+		// --- Foreign content: the open-element stack ---
+		// The preview's parser follows the HTML foreign-content rules, so
+		// a raw-text element name is only an HTML raw-text element when it
+		// is one in the parser's view. The scanner tracks the open elements
+		// (all of them, with their namespace) to decide that, following the
+		// parser: a raw-text name inside a foreign element is a foreign
+		// element, not HTML raw text; an SVG <title> is an HTML integration
+		// point, so a raw-text element inside it is HTML raw text and still
+		// truncates, while a <style> directly inside <svg> is foreign and
+		// does not. Certain start tags break out of foreign content
+		// (the parser pops the foreign elements and handles the tag as
+		// HTML), and an end tag for a foreign element or an integration
+		// point is ignored while a special HTML element is open above it.
+		// The stack is shared across the tokens of one render (a foreign
+		// element opened in an earlier token, for example across a blank
+		// line, is still open), and is reset whenever the render
+		// environment changes, because the engine creates a fresh
+		// environment per render.
+		type ElementNamespace = 'html' | 'svg' | 'math';
+		interface OpenElement {
+			name: string;
+			ns: ElementNamespace;
+			// True when this element is an HTML integration point: its
+			// children are parsed as HTML even though the element itself
+			// is foreign.
+			integration: boolean;
+		}
+		let renderEnv: unknown = null;
+		let openStack: OpenElement[] = [];
+		const ensureRenderStack = (env: unknown): void => {
+			// No environment means no render to share across: use a fresh
+			// stack per token.
+			if (env === undefined || env === null || env !== renderEnv) {
+				renderEnv = env;
+				openStack = [];
+			}
+		};
+		const isForeignContent = (): boolean => {
+			const top = openStack[openStack.length - 1];
+			return top !== undefined && top.ns !== 'html' && !top.integration;
+		};
+		// Decode character references in an attribute value (numeric
+		// decimal and hexadecimal, plus the named references that can
+		// appear in the values compared here).
+		const decodeCharRefs = (value: string): string => {
+			return value.replace(/&(#(?:[xX][0-9a-fA-F]+|[0-9]+)|sol|frasl|amp|lt|gt|quot|apos);?/gi, (match, body: string) => {
+				const lower = body.toLowerCase();
+				if (lower === 'sol' || lower === 'frasl') {
+					return '/';
+				}
+				if (lower === 'amp') {
+					return '&';
+				}
+				if (lower === 'lt') {
+					return '<';
+				}
+				if (lower === 'gt') {
+					return '>';
+				}
+				if (lower === 'quot') {
+					return '"';
+				}
+				if (lower === 'apos') {
+					return "'";
+				}
+				if (body.startsWith('#')) {
+					const num = body[1] === 'x' || body[1] === 'X' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+					if (!isNaN(num) && num > 0 && num <= 0x10FFFF) {
+						return String.fromCodePoint(num);
+					}
+				}
+				return match;
+			});
+		};
+		// Returns the decoded value of the named attribute of a tag, or
+		// undefined when the tag has no such attribute. Parses attributes
+		// properly (names, quoted and unquoted values), so a name inside
+		// another attribute's value or inside a longer name such as
+		// `data-encoding` is not mistaken for the attribute itself, and an
+		// unquoted value may contain `/` (as in `encoding=text/html`).
+		const getAttributeValue = (tag: string, attrName: string): string | undefined => {
+			const wanted = attrName.toLowerCase();
+			// Skip `<`, an optional `/`, and the tag name.
+			let k = tag.startsWith('</') ? 2 : 1;
+			while (k < tag.length && !/[\s\/>]/.test(tag[k])) {
+				k++;
+			}
+			while (k < tag.length) {
+				// Skip whitespace and `/` between attributes.
+				while (k < tag.length && (/\s/.test(tag[k]) || tag[k] === '/')) {
+					k++;
+				}
+				if (k >= tag.length || tag[k] === '>') {
+					return undefined;
+				}
+				// Attribute name.
+				const nameStart = k;
+				while (k < tag.length && !/[\s=\/>]/.test(tag[k])) {
+					k++;
+				}
+				const name = tag.slice(nameStart, k).toLowerCase();
+				// Skip whitespace before `=`.
+				while (k < tag.length && /\s/.test(tag[k])) {
+					k++;
+				}
+				let value: string | undefined;
+				if (tag[k] === '=') {
+					k++;
+					while (k < tag.length && /\s/.test(tag[k])) {
+						k++;
+					}
+					if (tag[k] === '"') {
+						const end = tag.indexOf('"', k + 1);
+						value = end === -1 ? tag.slice(k + 1) : tag.slice(k + 1, end);
+						k = end === -1 ? tag.length : end + 1;
+					} else if (tag[k] === "'") {
+						const end = tag.indexOf("'", k + 1);
+						value = end === -1 ? tag.slice(k + 1) : tag.slice(k + 1, end);
+						k = end === -1 ? tag.length : end + 1;
+					} else {
+						const valueStart = k;
+						while (k < tag.length && !/[\s>]/.test(tag[k])) {
+							k++;
+						}
+						value = tag.slice(valueStart, k);
+					}
+				}
+				if (name === wanted) {
+					return value === undefined ? '' : decodeCharRefs(value);
+				}
+				// Otherwise keep scanning for the wanted attribute.
+			}
+			return undefined;
+		};
+		// Start tags that break out of foreign content: the parser pops
+		// foreign elements until the content is HTML again, then handles
+		// the tag as HTML. `font` breaks out only with a color, face or
+		// size attribute.
+		const breakoutElementNames = new Set(['b', 'big', 'blockquote', 'body', 'br', 'center', 'code', 'dd', 'div', 'dl', 'dt', 'em', 'embed', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'hr', 'i', 'img', 'li', 'listing', 'menu', 'meta', 'nobr', 'ol', 'p', 'pre', 'ruby', 's', 'small', 'span', 'strong', 'strike', 'sub', 'sup', 'table', 'tt', 'u', 'ul', 'var']);
+		const isBreakoutTag = (name: string, tag: string): boolean => {
+			if (breakoutElementNames.has(name)) {
+				return true;
+			}
+			if (name === 'font') {
+				return getAttributeValue(tag, 'color') !== undefined || getAttributeValue(tag, 'face') !== undefined || getAttributeValue(tag, 'size') !== undefined;
+			}
+			return false;
+		};
+		// HTML elements that block an end tag for a foreign element or an
+		// integration point: the parser ignores that end tag while one of
+		// these is open above the match. (The spec's "special" elements;
+		// inline and formatting elements such as span, b and em, and
+		// foreign elements, do not block.)
+		const specialElementNames = new Set(['address', 'applet', 'area', 'article', 'aside', 'base', 'basefont', 'bgsound', 'blockquote', 'body', 'br', 'button', 'caption', 'center', 'col', 'colgroup', 'dd', 'details', 'dir', 'div', 'dl', 'dt', 'embed', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'frame', 'frameset', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'header', 'hgroup', 'hr', 'html', 'iframe', 'img', 'input', 'li', 'link', 'listing', 'main', 'marquee', 'menu', 'meta', 'nav', 'noembed', 'noframes', 'noscript', 'object', 'ol', 'p', 'param', 'plaintext', 'pre', 'script', 'section', 'select', 'source', 'style', 'summary', 'table', 'tbody', 'td', 'template', 'textarea', 'tfoot', 'th', 'thead', 'title', 'tr', 'track', 'ul', 'wbr', 'xmp']);
+		// Integration-point names, per namespace. `annotation-xml` is an
+		// integration point only in MathML and only with an HTML encoding.
+		const svgIntegrationPointNames = new Set(['foreignobject', 'desc', 'title']);
+		const mathIntegrationPointNames = new Set(['mi', 'mo', 'mn', 'ms', 'mtext']);
+		const isIntegrationPoint = (name: string, ns: 'svg' | 'math', tag: string): boolean => {
+			if (ns === 'svg') {
+				return svgIntegrationPointNames.has(name);
+			}
+			if (name === 'annotation-xml') {
+				const encoding = getAttributeValue(tag, 'encoding');
+				return encoding !== undefined && (encoding.trim().toLowerCase() === 'text/html' || encoding.trim().toLowerCase() === 'application/xhtml+xml');
+			}
+			return mathIntegrationPointNames.has(name);
+		};
+
 		// Escape a raw-text element's open tag unless its close tag follows in
 		// the same token (a properly closed element, e.g. a <style> block, is
 		// legitimate content and is left alone, contents included). The scan
@@ -397,12 +566,17 @@ export class MarkdownItEngine implements IMdParser {
 		// terminates.
 		const escapeTruncatingRawTextTags = (html: string): string => {
 			// Returns the index of the `>` ending the tag starting at `from`,
-			// or -1 if the tag is unterminated. Follows the HTML tokenizer's
+			// or -1 if the tag is unterminated, plus whether the tag is
+			// self-closing. The self-closing flag is the tokenizer's own:
+			// a `/` only counts when it appears where a tag name or an
+			// attribute name is expected, so a `/` inside an unquoted
+			// attribute value (as in `<title x=y/>`) does not make the tag
+			// self-closing. Follows the HTML tokenizer's
 			// tag states: the tag name, then attribute names and values. An
 			// `=` starts a value only after an attribute name; an `=` at the
 			// start of an attribute name (or in the tag name) is a name
 			// character, and a quote is a value delimiter only after `=`.
-			const scanTagEnd = (from: number): number => {
+			const scanTagEnd = (from: number): { end: number; selfClosing: boolean } => {
 				type TagState = 'tagName' | 'selfClosing' | 'beforeAttrName' | 'attrName' | 'afterAttrName' | 'beforeValue' | 'doubleQuoted' | 'singleQuoted' | 'unquoted';
 				const isWhitespace = (c: string): boolean => c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r';
 				let state: TagState = 'tagName';
@@ -419,7 +593,7 @@ export class MarkdownItEngine implements IMdParser {
 						}
 					} else if (state === 'unquoted') {
 						if (c === '>') {
-							return k;
+							return { end: k, selfClosing: state === 'selfClosing' };
 						}
 						if (isWhitespace(c)) {
 							state = 'beforeAttrName';
@@ -430,13 +604,13 @@ export class MarkdownItEngine implements IMdParser {
 						} else if (c === "'") {
 							state = 'singleQuoted';
 						} else if (c === '>') {
-							return k;
+							return { end: k, selfClosing: state === 'selfClosing' };
 						} else if (!isWhitespace(c)) {
 							state = 'unquoted';
 						}
 					} else if (state === 'tagName') {
 						if (c === '>') {
-							return k;
+							return { end: k, selfClosing: state === 'selfClosing' };
 						}
 						// A `/` immediately after `<` is the end-tag marker,
 						// not a self-closing solidus; only a `/` after at
@@ -449,7 +623,7 @@ export class MarkdownItEngine implements IMdParser {
 						}
 					} else if (state === 'selfClosing') {
 						if (c === '>') {
-							return k;
+							return { end: k, selfClosing: state === 'selfClosing' };
 						}
 						// Anything else reconsumes in the attribute state:
 						// a `/` followed by an attribute does not end the tag.
@@ -457,14 +631,14 @@ export class MarkdownItEngine implements IMdParser {
 						continue;
 					} else if (state === 'beforeAttrName') {
 						if (c === '>') {
-							return k;
+							return { end: k, selfClosing: state === 'selfClosing' };
 						}
 						if (!isWhitespace(c) && c !== '/') {
 							state = 'attrName';
 						}
 					} else if (state === 'attrName') {
 						if (c === '>') {
-							return k;
+							return { end: k, selfClosing: state === 'selfClosing' };
 						}
 						if (isWhitespace(c)) {
 							state = 'afterAttrName';
@@ -475,7 +649,7 @@ export class MarkdownItEngine implements IMdParser {
 						}
 					} else { // afterAttrName
 						if (c === '>') {
-							return k;
+							return { end: k, selfClosing: state === 'selfClosing' };
 						}
 						if (c === '=') {
 							state = 'beforeValue';
@@ -487,7 +661,7 @@ export class MarkdownItEngine implements IMdParser {
 					}
 					k++;
 				}
-				return -1;
+				return { end: -1, selfClosing: false };
 			};
 
 			// Close-tag positions per raw-text element name, and the positions
@@ -535,12 +709,42 @@ export class MarkdownItEngine implements IMdParser {
 				}
 				return scriptStateChanges;
 			};
-			// Results of the character-level script scan, cached by the
-			// position the scan started at. The scan's result depends only
-			// on that start position (it always begins in plain script
-			// data), so repeated openers before the same state change share
-			// one scan instead of each rescanning the suffix.
-			const scriptFallbackCache = new Map<number, number>();
+			// Comment terminators (`-->` and `--!>`) with their lengths,
+			// precomputed once per token. Looking one up by scanning the
+			// remaining suffix per comment is quadratic in the number of
+			// comments; these are searched by binary search.
+			let commentEnds: Array<{ pos: number; len: number }> | undefined;
+			const getCommentEnds = (): Array<{ pos: number; len: number }> => {
+				if (!commentEnds) {
+					commentEnds = [];
+					const endRe = /--!>|-->/g;
+					let match: RegExpExecArray | null;
+					while ((match = endRe.exec(html)) !== null) {
+						commentEnds.push({ pos: match.index, len: match[0].length });
+					}
+				}
+				return commentEnds;
+			};
+			const firstCommentEndAtOrAfter = (from: number): { pos: number; len: number } | undefined => {
+				const ends = getCommentEnds();
+				let lo = 0;
+				let hi = ends.length;
+				while (lo < hi) {
+					const mid = (lo + hi) >> 1;
+					if (ends[mid].pos < from) {
+						lo = mid + 1;
+					} else {
+						hi = mid;
+					}
+				}
+				return lo < ends.length ? ends[lo] : undefined;
+			};
+			// Results of the character-level script scan, shared across
+			// starting positions. The scan is deterministic in (position,
+			// state), so the result for every (position, state) visited is
+			// recorded: repeated openers whose scans overlap do not rescan
+			// the same suffix, which bounds the total work per token.
+			const scriptMemo = new Map<string, number>();
 
 			// Script data follows the HTML tokenizer's character-level
 			// states, including the dash states. `<!--` enters the
@@ -558,7 +762,29 @@ export class MarkdownItEngine implements IMdParser {
 			const scanScriptFrom = (start: number): number => {
 				let state: 'data' | 'escaped' | 'double' | 'escDash' | 'escDashDash' | 'dblDash' | 'dblDashDash' = 'data';
 				let j = start;
+				// A sticky match for the tag name at the current position.
+				// Matching against a slice of the remaining suffix would
+				// copy it on every `<`, which is quadratic in the number of
+				// tags; the sticky match reads the name in place.
+				const scriptTagNameRe = /<\/?([^ \t\n\f\r\/>]+)/y;
+				// The (position, state) pairs visited by this scan. When the
+				// scan returns, every pair on the path maps to that result:
+				// a later scan starting from any of them follows the same
+				// steps and returns the same result, so it stops at once.
+				const path: Array<{ j: number; state: typeof state }> = [];
+				const finish = (result: number): number => {
+					for (const p of path) {
+						scriptMemo.set(p.j + ':' + p.state, result);
+					}
+					return result;
+				};
 				while (j < html.length) {
+					const key = j + ':' + state;
+					const memoised = scriptMemo.get(key);
+					if (memoised !== undefined) {
+						return finish(memoised);
+					}
+					path.push({ j, state });
 					if (html.startsWith('<!--', j)) {
 						state = (state === 'double' || state === 'dblDash' || state === 'dblDashDash') ? 'dblDashDash' : 'escDashDash';
 						j += 4;
@@ -609,7 +835,8 @@ export class MarkdownItEngine implements IMdParser {
 						continue;
 					}
 					if (c === '<') {
-						const nameMatch = /^<\/?([^ \t\n\f\r\/>]+)/.exec(html.slice(j));
+						scriptTagNameRe.lastIndex = j;
+						const nameMatch = scriptTagNameRe.exec(html);
 						if (nameMatch && nameMatch[1].toLowerCase() === 'script') {
 							const isEnd = html[j + 1] === '/';
 							if (isEnd) {
@@ -622,7 +849,7 @@ export class MarkdownItEngine implements IMdParser {
 									j += nameMatch[0].length;
 									continue;
 								}
-								return j;
+								return finish(j);
 							}
 							if (state === 'escaped') {
 								state = 'double';
@@ -639,7 +866,7 @@ export class MarkdownItEngine implements IMdParser {
 					}
 					j++;
 				}
-				return -1;
+				return finish(-1);
 			};
 
 			// Returns the index of the end tag closing `tagName`, searching
@@ -667,15 +894,11 @@ export class MarkdownItEngine implements IMdParser {
 				// state change, not at `from`: nothing before it can change
 				// the state (no `</script>` and no `<!--`/`-->` precede it),
 				// so starting there keeps the scan proportional to the
-				// region from the first state change to the close tag, and
-				// the cached result is shared by every opener before the
-				// same state change.
-				let cached = scriptFallbackCache.get(changePos);
-				if (cached === undefined) {
-					cached = scanScriptFrom(changePos);
-					scriptFallbackCache.set(changePos, cached);
-				}
-				return cached;
+				// region from the first state change to the close tag. The
+				// scan itself shares results across starting positions
+				// through the memo, so interleaved openers and state
+				// changes do not rescan the same suffix per opener.
+				return scanScriptFrom(changePos);
 			};
 
 			// Returns the index of the `>` ending the doctype starting just
@@ -815,34 +1038,6 @@ export class MarkdownItEngine implements IMdParser {
 			// Set once an unclosed raw-text opener has been escaped: the
 			// text after it was raw text, so a `<!--` there is not a comment.
 			let escapedUnclosedOpener = false;
-			// Foreign content (SVG/MathML) and HTML integration points. A
-			// raw-text element name inside a foreign element is a foreign
-			// element, not an HTML raw-text element: an SVG <title> is an
-			// HTML integration point, so a raw-text element inside it is
-			// HTML raw text and still truncates, while a <style> directly
-			// inside <svg> is a foreign element and does not. Only the
-			// foreign roots and the integration points are tracked: any
-			// other element cannot change whether the content is foreign
-			// or HTML. The stack is per token; a foreign element opened in
-			// an earlier token (for example across a blank line) is not
-			// seen here.
-			const foreignElementNames = new Set(['svg', 'math']);
-			const integrationPointNames = new Set(['foreignobject', 'desc', 'title', 'annotation-xml', 'mi', 'mo', 'mn', 'ms', 'mtext']);
-			// Open foreign elements and integration points, innermost last.
-			// The content is foreign exactly when the innermost entry is
-			// a foreign element; inside an integration point it is HTML.
-			const foreignStack: { name: string; kind: 'foreign' | 'integration' }[] = [];
-			const isForeignContent = (): boolean => {
-				const top = foreignStack[foreignStack.length - 1];
-				return top !== undefined && top.kind === 'foreign';
-			};
-			// An <annotation-xml> is an integration point only when its
-			// encoding is text/html or application/xhtml+xml.
-			const isAnnotationXmlIntegrationPoint = (tag: string): boolean => {
-				const m = /\bencoding\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s\/>]+))/i.exec(tag);
-				const encoding = m ? (m[1] ?? m[2] ?? m[3] ?? '').trim().toLowerCase() : '';
-				return encoding === 'text/html' || encoding === 'application/xhtml+xml';
-			};
 			while (i < html.length) {
 				if (html[i] !== '<') {
 					const next = html.indexOf('<', i);
@@ -867,20 +1062,10 @@ export class MarkdownItEngine implements IMdParser {
 					// Otherwise the comment ends at the first --> or --!>.
 					// --!> is an incorrectly closed comment, but it still
 					// ends the comment.
-					const end1 = html.indexOf('-->', i + 4);
-					const end2 = html.indexOf('--!>', i + 4);
-					let end = -1;
-					let endLength = 3;
-					if (end1 !== -1 && (end2 === -1 || end1 < end2)) {
-						end = end1;
-						endLength = 3;
-					} else if (end2 !== -1) {
-						end = end2;
-						endLength = 4;
-					}
-					if (end !== -1) {
-						out += html.slice(i, end + endLength);
-						i = end + endLength;
+					const terminator = firstCommentEndAtOrAfter(i + 4);
+					if (terminator !== undefined) {
+						out += html.slice(i, terminator.pos + terminator.len);
+						i = terminator.pos + terminator.len;
 						continue;
 					}
 					// An unterminated `<!--` after an escaped raw-text
@@ -934,12 +1119,14 @@ export class MarkdownItEngine implements IMdParser {
 					i++;
 					continue;
 				}
-				const tagEnd = scanTagEnd(i);
-				if (tagEnd === -1) {
+				const tagScan = scanTagEnd(i);
+				if (tagScan.end === -1) {
 					// No complete tag: the rest is text.
 					out += html.slice(i);
 					break;
 				}
+				const tagEnd = tagScan.end;
+				const isSelfClosing = tagScan.selfClosing;
 				const tag = html.slice(i, tagEnd + 1);
 				// The name runs to the next tag-name delimiter (ASCII
 				// whitespace, `/` or `>`), so `title:bar` is a different
@@ -952,19 +1139,42 @@ export class MarkdownItEngine implements IMdParser {
 					continue;
 				}
 				const isEndTag = tag.startsWith('</');
-				const isSelfClosing = tag.endsWith('/>');
 				if (isEndTag) {
-					// Pop a matching foreign or integration-point element,
-					// and anything opened inside it.
+					// Find the matching open element.
 					let matched = -1;
-					for (let s = foreignStack.length - 1; s >= 0; s--) {
-						if (foreignStack[s].name === tagName) {
+					for (let s = openStack.length - 1; s >= 0; s--) {
+						if (openStack[s].name === tagName) {
 							matched = s;
 							break;
 						}
 					}
 					if (matched !== -1) {
-						foreignStack.length = matched;
+						const entry = openStack[matched];
+						let blocked = false;
+						if (entry.ns !== 'html') {
+							// An end tag for a foreign element or an
+							// integration point is ignored while a special
+							// HTML element is open above the match: the
+							// parser stays inside that element. Inline and
+							// formatting elements, and foreign elements, do
+							// not block.
+							for (let s = openStack.length - 1; s > matched; s--) {
+								const above = openStack[s];
+								if (above.ns === 'html' && specialElementNames.has(above.name)) {
+									blocked = true;
+									break;
+								}
+							}
+						}
+						if (!blocked) {
+							openStack.length = matched;
+							out += tag;
+							i = tagEnd + 1;
+							continue;
+						}
+						// Blocked: the parser ignores this end tag, so
+						// leave it literal for the preview's parser to
+						// ignore the same way.
 						out += tag;
 						i = tagEnd + 1;
 						continue;
@@ -983,33 +1193,49 @@ export class MarkdownItEngine implements IMdParser {
 					continue;
 				}
 				// Start tag.
-				if (isForeignContent()) {
-					// Inside a foreign element, a raw-text name is a
-					// foreign element, not an HTML raw-text element. An
-					// integration point re-enters HTML content; anything
-					// else stays foreign. A self-closing tag has no
-					// children, so it is not tracked.
-					if (!isSelfClosing) {
-						if (tagName === 'annotation-xml') {
-							foreignStack.push({ name: tagName, kind: isAnnotationXmlIntegrationPoint(tag) ? 'integration' : 'foreign' });
-						} else if (integrationPointNames.has(tagName)) {
-							foreignStack.push({ name: tagName, kind: 'integration' });
-						} else {
-							foreignStack.push({ name: tagName, kind: 'foreign' });
+				let inForeign = isForeignContent();
+				if (inForeign && isBreakoutTag(tagName, tag)) {
+					// A breakout tag exits foreign content: pop foreign
+					// elements until the content is HTML again (the top is
+					// an integration point, an HTML element, or the stack
+					// is empty), then handle the tag as HTML.
+					while (openStack.length > 0) {
+						const top = openStack[openStack.length - 1];
+						if (top.ns === 'html' || top.integration) {
+							break;
 						}
+						openStack.pop();
+					}
+					inForeign = false;
+				}
+				if (inForeign) {
+					// Inside a foreign element, a raw-text name is a
+					// foreign element, not an HTML raw-text element. The
+					// element takes the namespace of the foreign element
+					// it is inside; an integration point re-enters HTML
+					// content. A self-closing tag has no children, so it
+					// is not tracked.
+					if (!isSelfClosing) {
+						const ns = openStack[openStack.length - 1].ns as 'svg' | 'math';
+						openStack.push({ name: tagName, ns, integration: isIntegrationPoint(tagName, ns, tag) });
 					}
 					out += tag;
 					i = tagEnd + 1;
 					continue;
 				}
 				// HTML content.
-				if (!isSelfClosing && foreignElementNames.has(tagName)) {
-					foreignStack.push({ name: tagName, kind: 'foreign' });
+				if (!isSelfClosing && (tagName === 'svg' || tagName === 'math')) {
+					openStack.push({ name: tagName, ns: tagName as 'svg' | 'math', integration: false });
 					out += tag;
 					i = tagEnd + 1;
 					continue;
 				}
 				if (!rawTextElementNames.includes(tagName)) {
+					// An ordinary HTML element: track it, so an end tag
+					// for an ancestor above it is handled correctly.
+					if (!isSelfClosing) {
+						openStack.push({ name: tagName, ns: 'html', integration: false });
+					}
 					out += tag;
 					i = tagEnd + 1;
 					continue;
@@ -1032,7 +1258,7 @@ export class MarkdownItEngine implements IMdParser {
 					i = tagEnd + 1;
 					continue;
 				}
-				const closeEnd = scanTagEnd(closeStart);
+				const closeEnd = scanTagEnd(closeStart).end;
 				if (closeEnd === -1) {
 					// Unterminated end tag: escape the opener instead.
 					out += md.utils.escapeHtml(tag);
@@ -1051,6 +1277,7 @@ export class MarkdownItEngine implements IMdParser {
 		md.renderer.rules.html_inline = (tokens, idx, options, env, self) => {
 			const token = tokens[idx];
 			// An `html_inline` token holds exactly one tag.
+			ensureRenderStack(env);
 			token.content = escapeTruncatingRawTextTags(token.content);
 			if (originalInline) {
 				return originalInline(tokens, idx, options, env, self);
@@ -1062,6 +1289,7 @@ export class MarkdownItEngine implements IMdParser {
 		const originalBlock = md.renderer.rules.html_block;
 		md.renderer.rules.html_block = (tokens, idx, options, env, self) => {
 			const token = tokens[idx];
+			ensureRenderStack(env);
 			token.content = escapeTruncatingRawTextTags(token.content);
 			if (originalBlock) {
 				return originalBlock(tokens, idx, options, env, self);

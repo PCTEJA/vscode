@@ -434,6 +434,71 @@ suite('markdown.engine', () => {
 			assert.ok(html.includes('<style>bad</style>'), `Expected <style> directly inside <svg> to be preserved verbatim. Got: ${html}`);
 			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
 		});
+
+		test('Does not rescan the whole suffix per opener for interleaved script openers and comments', async () => {
+			const engine = createNewMarkdownEngine();
+			const input = '<script><!--'.repeat(2000) + '</script>' + '\n\n## After';
+			const start = Date.now();
+			const html = (await engine.render(input)).html;
+			assert.ok(Date.now() - start < 5000, `Expected interleaved script openers and comments to render within 5s. Took: ${Date.now() - start}ms`);
+			assert.ok(html.includes('<h2'), `Expected heading after interleaved openers to render. Got: ${html.slice(0, 200)}`);
+		});
+
+		test('Escapes a raw-text element after an HTML breakout tag inside SVG', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><p><style>bad</p></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after a breakout <p> inside <svg> to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Does not treat a slash inside an unquoted attribute value as self-closing', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title x=y/><style>bad</title></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> inside an SVG title with an unquoted slash value to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG title to render. Got: ${html}`);
+		});
+
+		test('Reads an unquoted annotation-xml encoding', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><math><annotation-xml encoding=text/html><style>bad</annotation-xml></math></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> inside an annotation-xml with an unquoted HTML encoding to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the MathML element to render. Got: ${html}`);
+		});
+
+		test('Decodes a character reference in an annotation-xml encoding', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><math><annotation-xml encoding="text&#47;html"><style>bad</annotation-xml></math></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> inside an annotation-xml with an encoded HTML encoding to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the MathML element to render. Got: ${html}`);
+		});
+
+		test('Does not mistake a data-encoding attribute for an encoding', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><math><annotation-xml data-encoding="text/html"><style>bad</annotation-xml></math></div>\n\n## After')).html;
+			assert.ok(html.includes('<style>bad'), `Expected <style> inside an annotation-xml without an HTML encoding to be preserved. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the MathML element to render. Got: ${html}`);
+		});
+
+		test('Ignores an end tag for an ancestor while an HTML element is open inside it', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><title><div></title><style>bad</div></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> after an ignored </title> to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Does not treat annotation-xml in SVG as an integration point', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg><annotation-xml encoding="text/html"><title><style>bad</title></annotation-xml></svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> inside an SVG title within an SVG annotation-xml to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
+
+		test('Keeps foreign context across a blank line', async () => {
+			const engine = createNewMarkdownEngine();
+			const html = (await engine.render('<div><svg>\n\n<title><style>bad</title>\n\n</svg></div>\n\n## After')).html;
+			assert.ok(html.includes('&lt;style&gt;'), `Expected <style> inside an SVG title across a blank line to be escaped. Got: ${html}`);
+			assert.ok(html.includes('<h2'), `Expected heading after the SVG element to render. Got: ${html}`);
+		});
 	});
 
 	suite('image-caching', () => {
